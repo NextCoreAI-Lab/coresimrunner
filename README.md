@@ -12,6 +12,7 @@ against **Open5GS** and **Free5GC**.
 - **4G**: multi-UE attach + EPS bearer establishment (S1AP/NAS over SCTP)
 - **Sequential registration** with GTP-U encapsulated NAS
 - **VoNR**: IMS SIP REGISTER and INVITE call through the UPF GTP-U tunnel
+- **SMS over IMS** (TS 24.341): MO SMS via SIP MESSAGE carrying an RP-DATA PDU
 - **Simple configuration**: one `.env` file, every key overridable via CLI
 
 ## Installation
@@ -80,6 +81,7 @@ Edit the keys for your environment:
 | `DNN` / `APN` | Data network name (5G / 4G) |
 | `ENABLE_IMS` | `true` = also provision IMS subscribers to pyHSS |
 | `UPF_IP` / `PCSCF_IP` / `PCSCF_PORT` | VoNR IMS settings |
+| `SMSC_ADDR` / `SMS_TEXT` / `SMS_DEST` | SMS over IMS (SMSC, message text, recipient) |
 
 See `.env.example` for the complete list. Every key can also be set on
 the command line (CLI always wins) — run `coresimrunner --help` for the mapping.
@@ -117,6 +119,10 @@ coresimrunner --mode seq-reg --imsi 0000000001 0000000002 --core-network open5gs
 
 # VoNR: 5G registration + IMS PDU + SIP REGISTER + INVITE call
 coresimrunner --mode vonr --imsi 0000000001 --core-network open5gs
+
+# SMS over IMS: register, then send an MO SMS (no voice call)
+coresimrunner --mode vonr --skip-call --imsi 0000000001 \
+        --smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678
 ```
 
 Override anything on the command line:
@@ -128,6 +134,23 @@ coresimrunner --mode provision --count 5 --core-network open5gs \
 ```
 
 Full option list and descriptions: `coresimrunner --help`.
+
+### SMS over IMS (TS 24.341)
+
+SMS is an add-on to `--mode vonr`: after IMS registration the tool encodes an
+RP-DATA PDU (SMS-SUBMIT, TS 24.011 / TS 23.040) and sends it in a SIP
+`MESSAGE` request with `Content-Type: application/vnd.3gpp.sms`, addressed to
+the IP-SM-GW (SMSC) through the same GTP-U tunnel.
+
+| Option / key | Meaning |
+|----|----|
+| `--sms-text` / `SMS_TEXT` | Message body (GSM 7-bit). Setting it enables the SMS phase |
+| `--smsc` / `SMSC_ADDR` | SMSC / IP-SM-GW: a number, or a full `sip:`/`tel:` URI. Must match your IMS core |
+| `--sms-dest` / `SMS_DEST` | Recipient number (TP-DA); defaults to `--callee-phone` |
+
+Combine with `--skip-call` to register + send SMS without a voice call.
+Verify on the wire with:
+`tshark -i <iface> -Y 'sip.CSeq.method=="MESSAGE"'`.
 
 ## Project Layout
 
@@ -147,3 +170,23 @@ extras/
 ├── ueransim_config/        # UERANSIM gNB/UE reference configs
 └── cscf_vulnerabilities/   # CSCF security research PoCs
 ```
+
+## License
+
+Copyright (c) 2026 CoreSimRunner Contributors
+
+CoreSimRunner is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+CoreSimRunner is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+CoreSimRunner. If not, see <https://www.gnu.org/licenses/>.
+
+The full license text is in [LICENSE](LICENSE).
+
+

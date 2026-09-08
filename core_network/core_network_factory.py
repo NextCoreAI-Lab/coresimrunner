@@ -6,7 +6,7 @@ core network implementation based on the configuration.
 """
 
 from typing import Optional
-from coresimrunner.config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
 from coresimrunner.core_network.core_network import CoreNetwork
 from coresimrunner.core_network.free5gc_impl import Free5GC
 from coresimrunner.core_network.open5gs_impl import Open5GS

@@ -60,6 +60,9 @@ setup(
     ),
     long_description=read_long_description(),
     long_description_content_type="text/markdown",
+    # GPL-3.0-or-later: CryptoMobile (a hard install_requires below) is GPLv2+,
+    # and "v2 or later" permits relicensing the combined work under GPLv3.
+    license="GPL-3.0-or-later",
     python_requires=">=3.8",
     # The repository root is the `coresimrunner` package itself
     package_dir={"coresimrunner": "."},
@@ -68,6 +71,7 @@ setup(
         "coresimrunner.core_network",
         "coresimrunner.integration",
         "coresimrunner.ims",
+        "coresimrunner.runner",
     ],
     # Ship subscription templates, the config template (.env.example,
     # always committed) and the local .env (when present, e.g. local
@@ -84,6 +88,8 @@ setup(
         ],
     },
     include_package_data=True,
+    # Ship the license text in both the sdist and the wheel.
+    license_files=["LICENSE"],
     install_requires=_REQUIRES,
     extras_require={
         "test": ["pytest"],
@@ -94,6 +100,7 @@ setup(
         ],
     },
     classifiers=[
+        "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
         "Programming Language :: Python :: 3",
         "Programming Language :: Python :: 3.8",
         "Topic :: System :: Networking",

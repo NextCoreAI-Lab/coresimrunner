@@ -45,7 +45,7 @@ except ImportError as e:
     print(f"Error importing required packages: {e}")
     sys.exit(1)
 
-from coresimrunner.config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
 from coresimrunner.integration.integrated_messages import (
     NGAPSetupReqeust, ProcedureCode, plmn_bcd_encode, plmn_bcd_decode
 )

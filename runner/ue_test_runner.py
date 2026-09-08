@@ -25,7 +25,7 @@ if PYCRATE_PATH not in sys.path:
 if CRYPTOMOBILE_PATH not in sys.path:
     sys.path.insert(0, CRYPTOMOBILE_PATH)
 
-from coresimrunner.config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
 
 
 class UETestRunner:

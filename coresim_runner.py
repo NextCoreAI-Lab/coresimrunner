@@ -22,12 +22,12 @@ if _PKG_PARENT not in sys.path:
 
 from loguru import logger
 
-from coresimrunner.config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
 from coresimrunner.core_network.core_network_factory import create_core_network
-from coresimrunner.ue_test_runner import UETestRunner
+from coresimrunner.runner.ue_test_runner import UETestRunner
 from coresimrunner.integration.integrated_4g_gnb import Integrated4GGNB
 from coresimrunner.integration.integrated_4g_ue import _format_sgw_addr, _format_teid
-from coresimrunner.sequential_reg_runner import SequentialRegRunner
+from coresimrunner.runner.sequential_reg_runner import SequentialRegRunner
 from coresimrunner.ims.vonr_session import VoNRSessionRunner
 
 
@@ -266,6 +266,11 @@ def run_vonr(args, config_loader):
         callee_phone = args.callee_phone or config_loader.get("CALLEE_PHONE", "13012345678")
         skip_call = args.skip_call
 
+        # SMS over IMS (TS 24.341) parameters — sent only if sms_text is set
+        smsc_number = args.smsc or config_loader.get("SMSC_ADDR", "")
+        sms_text = args.sms_text or config_loader.get("SMS_TEXT")
+        sms_dest = args.sms_dest or config_loader.get("SMS_DEST")
+
         print(f"\n{'='*70}")
         print(f"  VoNR IMS Session Establishment")
         print(f"{'='*70}")
@@ -278,6 +283,10 @@ def run_vonr(args, config_loader):
         print(f"  Caller:     {caller_phone}")
         print(f"  Callee:     {callee_phone}")
         print(f"  Skip Call:  {skip_call}")
+        if sms_text is not None:
+            print(f"  SMSC:       {smsc_number or '(unset)'}")
+            print(f"  SMS Text:   {sms_text!r}")
+            print(f"  SMS Dest:   {sms_dest or callee_phone}")
         print(f"{'='*70}\n")
 
         runner = VoNRSessionRunner(
@@ -294,12 +303,15 @@ def run_vonr(args, config_loader):
             ims_domain=ims_domain,
             caller_phone=caller_phone,
             callee_phone=callee_phone,
+            smsc_number=smsc_number,
             tac=tac,
             slices=slices,
             log_level=log_level,
         )
 
-        return runner.run(skip_call=skip_call)
+        return runner.run(skip_call=skip_call,
+                          sms_text=sms_text,
+                          sms_dest=sms_dest)
 
     except Exception as e:
         print(f"Error running VoNR session: {e}")
@@ -460,6 +472,9 @@ _CLI_ENV_MAPPING = {
     "pcscf_port": "PCSCF_PORT",
     "caller_phone": "CALLER_PHONE",
     "callee_phone": "CALLEE_PHONE",
+    "smsc": "SMSC_ADDR",
+    "sms_text": "SMS_TEXT",
+    "sms_dest": "SMS_DEST",
 }
 
 
@@ -516,6 +531,12 @@ Examples:
 
   # VoNR REGISTER only (no call)
   %(prog)s --mode vonr --skip-call --imsi 0000000001
+
+  # REGISTER + SMS over IMS (TS 24.341), no voice call
+  %(prog)s --mode vonr --skip-call --imsi 0000000001 --smsc 13012345600 --sms-text "Hello IMS"
+
+  # REGISTER + VoNR call + SMS in one session
+  %(prog)s --mode vonr --imsi 0000000001 --smsc 13012345600 --sms-text "Hi" --sms-dest 13012345678
 
   # Run with an explicit .env file (any .env key can also be overridden via CLI)
   %(prog)s --env-file /path/to/my.env --mode ue-test --core-network open5gs
@@ -797,6 +818,26 @@ Examples:
         help="Only perform SIP REGISTER, skip VoNR INVITE call setup",
         action="store_true",
         default=False
+    )
+    parser.add_argument(
+        "--sms-text",
+        help="Send an MO SMS over IMS (TS 24.341) with this text after registration "
+             "(default: from .env SMS_TEXT; omit to skip SMS)",
+        type=str,
+        default=None
+    )
+    parser.add_argument(
+        "--sms-dest",
+        help="SMS recipient number / TP-DA (default: from .env SMS_DEST, else --callee-phone)",
+        type=str,
+        default=None
+    )
+    parser.add_argument(
+        "--smsc",
+        help="SMSC / IP-SM-GW address for SMS over IMS: a number, or a full sip:/tel: URI "
+             "(default: from .env SMSC_ADDR). Used as RP-Destination-Address + SIP Request-URI",
+        type=str,
+        default=None
     )
 
     args = parser.parse_args()

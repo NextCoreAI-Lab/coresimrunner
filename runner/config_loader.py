@@ -11,15 +11,15 @@ import re
 from typing import Dict, Any, Optional
 
 
-# Default profiles directory (backend/data/profiles/)
-_DEFAULT_PROFILES_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "data", "profiles"
-)
+# Directory of the `coresimrunner` package. This module lives in its `runner`
+# subpackage, so the package directory is two levels up from this file. Keeping
+# _PACKAGE_DIR aimed at the package rather than at runner/ is what makes the
+# bundled .env and the profiles directory below resolve to exactly the same
+# places they did before the subpackage was introduced.
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Directory containing this module (the installed package directory).
-# Used as a fallback location for the bundled .env when the CLI is
-# run from an arbitrary working directory after `pip install`.
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Default profiles directory (backend/data/profiles/)
+_DEFAULT_PROFILES_DIR = os.path.join(_PACKAGE_DIR, "..", "data", "profiles")
 
 
 class ConfigLoader:

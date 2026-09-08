@@ -15,7 +15,7 @@ from argparse import Namespace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
-from config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
