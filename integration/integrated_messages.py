@@ -181,6 +181,83 @@ def plmn_bcd_decode(bcd_bytes):
 
 
 # ============================================================================
+# IMSI helpers (TS 23.003)
+# ============================================================================
+# An IMSI is at most 15 digits: MCC (3) + MNC (2 or 3) + MSIN (the remainder).
+# The MSIN width therefore depends on the MNC length and must never be
+# hardcoded - a 3-digit MNC combined with a 10-digit MSIN yields a 16-digit
+# IMSI, which the core network rejects. Everything below derives the width
+# from the PLMN instead, and IMSIs are passed around in their full 15-digit
+# form rather than as a bare MSIN suffix.
+
+IMSI_LEN = 15
+
+
+def msin_width(plmn) -> int:
+    """Number of MSIN digits a PLMN (MCC+MNC) leaves room for: 15 - len(PLMN)."""
+    return IMSI_LEN - len(str(plmn))
+
+
+def build_imsi(plmn, msin) -> str:
+    """Assemble a full IMSI from a PLMN and an MSIN, left-padding the MSIN.
+
+    Raises ValueError when the MSIN does not fit the PLMN rather than silently
+    truncating it into an IMSI that matches no provisioned subscription.
+    """
+    plmn = str(plmn)
+    msin = str(msin)
+    width = msin_width(plmn)
+    if width < 1:
+        raise ValueError(
+            f"PLMN {plmn!r} leaves no room for an MSIN "
+            f"(an IMSI is at most {IMSI_LEN} digits)"
+        )
+    if not msin.isdigit():
+        raise ValueError(f"MSIN must be digits only, got {msin!r}")
+    if len(msin) > width:
+        raise ValueError(
+            f"MSIN {msin!r} is {len(msin)} digits but PLMN {plmn!r} "
+            f"allows at most {width}"
+        )
+    return plmn + msin.zfill(width)
+
+
+def imsi_from_index(plmn, index) -> str:
+    """Full IMSI for a sequential subscription index (1 -> PLMN + 0...01)."""
+    return build_imsi(plmn, str(int(index)))
+
+
+def default_imsi(plmn) -> str:
+    """The first IMSI of a PLMN's range, used when none is configured."""
+    return imsi_from_index(plmn, 1)
+
+
+def msin_of(imsi, plmn) -> str:
+    """The MSIN part of a full IMSI: the IMSI with its PLMN prefix removed."""
+    return str(imsi)[len(str(plmn)):]
+
+
+def validate_imsi(imsi, plmn=None) -> str:
+    """Check that `imsi` is a full IMSI and return it.
+
+    Exactly IMSI_LEN digits; when a PLMN is given the IMSI must also start with
+    it, so a mismatch between --plmn and --imsi fails here instead of surfacing
+    later as an authentication rejection from the core.
+    """
+    imsi = str(imsi).strip()
+    if not imsi.isdigit():
+        raise ValueError(f"IMSI must be digits only, got {imsi!r}")
+    if len(imsi) != IMSI_LEN:
+        raise ValueError(
+            f"IMSI must be the full {IMSI_LEN} digits (MCC + MNC + MSIN), "
+            f"got {imsi!r} ({len(imsi)} digits)"
+        )
+    if plmn is not None and not imsi.startswith(str(plmn)):
+        raise ValueError(f"IMSI {imsi!r} does not start with PLMN {plmn!r}")
+    return imsi
+
+
+# ============================================================================
 # Helper Functions (from 5gregpdu/message/message.py)
 # ============================================================================
 
@@ -403,7 +480,7 @@ def InitialUEMessage(plmn_bcd: bytes, tac: str, nr_cell_id=1, ran_ue_ngap_id=1,
     plmn = plmn_bcd_decode(plmn_bcd)
     
     # Build NAS Registration Request using pycrate (produces correct encoding)
-    msin = supi[-10:] if supi else '0000000001'
+    msin = msin_of(supi, plmn) if supi else str(default_imsi(plmn))[len(plmn):]
     nssai = slices if slices else [{'SST': 1}]
     nas_pdu = fgmm_registration_request_message(
         msin=msin,
@@ -483,9 +560,10 @@ def SecurityModeCompleteMessage(amf_ue_ngap_id, kseaf, plmn_bcd: bytes, slices, 
     k_nas_int = k_nas_int[16:]
     
     # Use the full Registration Request for SMC NAS Container (includes NSSAI, 5GMMCap, etc.)
+    smc_plmn = plmn_bcd_decode(plmn_bcd)
     regReqMsg = fgmm_registration_request_full_message(
-        msin=SUPI.decode()[-10:], 
-        plmn=plmn_bcd_decode(plmn_bcd), 
+        msin=msin_of(SUPI.decode(), smc_plmn),
+        plmn=smc_plmn, 
         nssai=[slices]
     )
     secModeMsg = fgmm_security_mode_command_message(regReqMsg, imeisv)

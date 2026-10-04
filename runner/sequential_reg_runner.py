@@ -47,7 +47,8 @@ except ImportError as e:
 
 from coresimrunner.runner.config_loader import ConfigLoader
 from coresimrunner.integration.integrated_messages import (
-    NGAPSetupReqeust, ProcedureCode, plmn_bcd_encode, plmn_bcd_decode
+    NGAPSetupReqeust, ProcedureCode, plmn_bcd_encode, plmn_bcd_decode,
+    imsi_from_index, msin_of,
 )
 from coresimrunner.integration.integrated_ue import IntegratedUE
 
@@ -113,7 +114,10 @@ class SequentialRegRunner:
         self.gnb_address = gnb_address
         self.amf_address = amf_address
         self.amf_port = amf_port
-        self.imsi_list = imsi_list or ["0000000001", "0000000002"]
+        self.imsi_list = imsi_list or [
+            imsi_from_index(self.mcc + self.mnc, 1),
+            imsi_from_index(self.mcc + self.mnc, 2),
+        ]
         self.ki = ki
         self.opc = opc
         self.dnn = dnn
@@ -613,15 +617,15 @@ class SequentialRegRunner:
         logger.info("ROUND 1: Register UE1 via original gNB")
         logger.info("=" * 60)
 
-        imsi_suffix = self.imsi_list[0]
-        logger.info(f"\nUE1: IMSI suffix={imsi_suffix}")
+        imsi = self.imsi_list[0]
+        logger.info(f"\nUE1: IMSI={imsi}")
 
         # Create UE1
-        current_imeisv = '{:016d}'.format(int(imsi_suffix))
+        current_imeisv = '{:016d}'.format(int(msin_of(imsi, self.mcc + self.mnc)))
         ue1 = IntegratedUE(
             mcc=self.mcc,
             mnc=self.mnc,
-            imsi_suffix10=imsi_suffix,
+            imsi=imsi,
             ran_ue_ngap_id=1,
             gnb_nr_cell_id=self.gnb_nr_cell_id,
             gnb_address=self.gnb_address,
@@ -793,14 +797,14 @@ class SequentialRegRunner:
             gtpu_udp_sock.close()
             return
 
-        imsi_suffix_ue2 = self.imsi_list[1]
-        logger.info(f"\nStep 4: Creating UE2 with IMSI suffix={imsi_suffix_ue2}...")
+        imsi_ue2 = self.imsi_list[1]
+        logger.info(f"\nStep 4: Creating UE2 with IMSI={imsi_ue2}...")
 
-        current_imeisv = '{:016d}'.format(int(imsi_suffix_ue2))
+        current_imeisv = '{:016d}'.format(int(msin_of(imsi_ue2, self.mcc + self.mnc)))
         ue2 = IntegratedUE(
             mcc=self.mcc,
             mnc=self.mnc,
-            imsi_suffix10=imsi_suffix_ue2,
+            imsi=imsi_ue2,
             ran_ue_ngap_id=2,
             gnb_nr_cell_id=self.gnb_nr_cell_id,
             gnb_address=ip_a,  # Use IP_A as gNB address for UE2

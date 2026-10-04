@@ -42,6 +42,9 @@ except ImportError as e:
 
 from coresimrunner.integration.integrated_messages import NGAPSetupReqeust
 from coresimrunner.integration.integrated_messages import ProcedureCode
+from coresimrunner.integration.integrated_messages import (
+    build_imsi, default_imsi, msin_of, validate_imsi,
+)
 from coresimrunner.integration.integrated_ue import IntegratedUE
 
 
@@ -65,7 +68,7 @@ class IntegratedGNB:
                  gnb_id_len: int = 32,
                  gnb_nr_cell_id: int = 1,
                  gnb_name: str = "gnb1",
-                 start_suffix10: str = "0000000001",
+                 start_imsi: Optional[str] = None,
                  number_of_ues: int = 1,
                  ki: str = "12341234123412341234123412340000",
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
@@ -92,7 +95,8 @@ class IntegratedGNB:
             gnb_id_len: gNodeB ID length
             gnb_nr_cell_id: NR Cell ID
             gnb_name: gNodeB name
-            start_suffix10: Starting IMSI suffix (10 digits)
+            start_imsi: Starting full IMSI (15 digits: MCC + MNC + MSIN).
+                Defaults to the first IMSI of this gNB's PLMN (MCC + MNC).
             number_of_ues: Number of UEs to simulate
             ki: Subscriber authentication key (hex string)
             opc: Operator ciphered variant (hex string)
@@ -118,7 +122,7 @@ class IntegratedGNB:
         self.gnb_name = gnb_name
         
         # UE configuration
-        self.start_suffix10 = start_suffix10
+        self.start_imsi = start_imsi
         self.number_of_ues = number_of_ues
         self.ki = ki
         self.opc = opc
@@ -175,17 +179,24 @@ class IntegratedGNB:
 
     def _initialize_ues(self):
         """Initialize all UEs and send initial messages."""
-        start_suffix10 = int(self.start_suffix10)
-        logger.info(f"Initializing {self.number_of_ues} UEs...")
+        # IMSIs are handled in full 15-digit form (MCC + MNC + MSIN). The PLMN is
+        # fixed for this gNB, so sequential UEs increment only the MSIN, whose
+        # width follows the MNC length rather than being hardcoded to 10.
+        plmn = self.mcc + self.mnc
+        start_imsi = validate_imsi(self.start_imsi, plmn) if self.start_imsi else default_imsi(plmn)
+        start_msin = int(msin_of(start_imsi, plmn))
+        logger.info(f"Initializing {self.number_of_ues} UEs from IMSI {start_imsi}...")
         
-        for idx, ueid in tqdm(enumerate(range(start_suffix10, start_suffix10 + self.number_of_ues)), desc="Initializing UEs"):
+        for idx, ueid in tqdm(enumerate(range(start_msin, start_msin + self.number_of_ues)), desc="Initializing UEs"):
+            # Full IMSI for this UE: fixed PLMN (MCC + MNC) plus incrementing MSIN.
+            imsi = build_imsi(plmn, str(ueid))
             # Generate IMEI SV for this UE
             current_imeisv = '{:016d}'.format(ueid)
             
             ue = IntegratedUE(
                 mcc=self.mcc, 
                 mnc=self.mnc, 
-                imsi_suffix10='{:010d}'.format(ueid), 
+                imsi=imsi, 
                 ran_ue_ngap_id=idx + 1, 
                 gnb_nr_cell_id=self.gnb_nr_cell_id, 
                 gnb_address=self.gnb_address, 

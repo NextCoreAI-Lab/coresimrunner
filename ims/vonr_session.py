@@ -1912,7 +1912,7 @@ class VoNRSessionRunner:
     def __init__(self,
                  mcc: str = "460",
                  mnc: str = "09",
-                 imsi_suffix10: str = "0000000001",
+                 imsi: str = None,
                  ki: str = "12341234123412341234123412340000",
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
                  gnb_address: str = "192.168.55.9",
@@ -1932,7 +1932,7 @@ class VoNRSessionRunner:
         """
         Args:
             mcc/mnc: PLMN identity
-            imsi_suffix10: IMSI suffix (10 digits)
+            imsi: Full 15-digit IMSI (MCC + MNC + MSIN); defaults to the PLMN's first IMSI
             ki/opc: Subscriber credentials (hex)
             gnb_address: gNodeB IP (for NGAP SCTP + GTP-U downlink)
             amf_address: AMF IP for NGAP
@@ -1949,8 +1949,15 @@ class VoNRSessionRunner:
         """
         self.mcc = mcc
         self.mnc = mnc
-        self.imsi_suffix10 = imsi_suffix10
-        self.imsi = f"{mcc}{mnc}{imsi_suffix10.zfill(10)}"
+        # Full 15-digit IMSI (MCC + MNC + MSIN). Derive the default from the
+        # PLMN when the caller omits it, and validate any IMSI supplied so a
+        # --plmn/--imsi mismatch fails here instead of at authentication time.
+        from coresimrunner.integration.integrated_messages import (
+            default_imsi, validate_imsi,
+        )
+        self.imsi = (
+            validate_imsi(imsi, mcc + mnc) if imsi else default_imsi(mcc + mnc)
+        )
         self.ki = ki
         self.opc = opc
         self.gnb_address = gnb_address
@@ -2010,7 +2017,7 @@ class VoNRSessionRunner:
                 tac=self.tac,
                 gnb_nr_cell_id=self.gnb_nr_cell_id,
                 gnb_name="CoreSim-VoNR-gNB",
-                start_suffix10=self.imsi_suffix10,
+                start_imsi=self.imsi,
                 number_of_ues=1,
                 ki=self.ki,
                 opc=self.opc,
@@ -2866,13 +2873,13 @@ Examples:
   python vonr_session.py --skip-call --smsc 13012345600 --sms-text "Hi IMS"
 
   # Custom configuration
-  python vonr_session.py --imsi 0000000001 --gnb-address 192.168.55.9 \\
+  python vonr_session.py --imsi 460090000000001 --gnb-address 192.168.55.9 \\
     --amf-address 192.168.55.53 --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21
         """
     )
 
-    parser.add_argument("--imsi", default="0000000001",
-                        help="IMSI suffix (10 digits, default: 0000000001)")
+    parser.add_argument("--imsi", default="460090000000001",
+                        help="Full 15-digit IMSI (default: 460090000000001)")
     parser.add_argument("--plmn", default="46009",
                         help="PLMN (MCC+MNC, default: 46009)")
     parser.add_argument("--ki", default="12341234123412341234123412340000",
@@ -2918,7 +2925,7 @@ Examples:
     runner = VoNRSessionRunner(
         mcc=mcc,
         mnc=mnc,
-        imsi_suffix10=args.imsi,
+        imsi=args.imsi,
         ki=args.ki,
         opc=args.opc,
         gnb_address=args.gnb_address,

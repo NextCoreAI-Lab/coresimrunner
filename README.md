@@ -115,13 +115,13 @@ coresimrunner --mode ue-test --count 10 --core-network open5gs
 coresimrunner --mode 4g-test --count 10 --core-network open5gs
 
 # Sequential 2-round registration with GTP-U encapsulation
-coresimrunner --mode seq-reg --imsi 0000000001 0000000002 --core-network open5gs
+coresimrunner --mode seq-reg --imsi 460090000000001 460090000000002 --core-network open5gs
 
 # VoNR: 5G registration + IMS PDU + SIP REGISTER + INVITE call
-coresimrunner --mode vonr --imsi 0000000001 --core-network open5gs
+coresimrunner --mode vonr --imsi 460090000000001 --core-network open5gs
 
 # SMS over IMS: register, then send an MO SMS (no voice call)
-coresimrunner --mode vonr --skip-call --imsi 0000000001 \
+coresimrunner --mode vonr --skip-call --imsi 460090000000001 \
         --smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678
 ```
 
@@ -134,6 +134,101 @@ coresimrunner --mode provision --count 5 --core-network open5gs \
 ```
 
 Full option list and descriptions: `coresimrunner --help`.
+
+### Complete examples (all options explicit)
+
+The quick examples above read credentials and endpoints from `.env`. These spell
+**everything** out on the command line — PLMN, Ki, OPc, the RAN/core addresses,
+and (for VoNR dialing) the P-CSCF, UPF and phone numbers. Values match the
+`.env.example` defaults (PLMN `46009`, Ki `1234…0000`, OPc `71a1…131f`).
+
+```bash
+# Provision 5 subscriptions (Open5GS WebUI + pyHSS when --enable-ims)
+coresimrunner --mode provision --core-network open5gs --count 5 \
+        --plmn 46009 --initial-imsi-index 1 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --dnn internet --enable-ims \
+        --core-address 192.168.100.11 --webui-port 9999 \
+        --username admin --password 1423
+
+# 5G: register 3 UEs + establish PDU sessions
+coresimrunner --mode ue-test --core-network open5gs --count 3 \
+        --plmn 46009 --start-imsi 460090000000001 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
+        --dnn internet --tac 000001
+
+# 4G: attach 3 UEs + establish EPS bearers
+coresimrunner --mode 4g-test --core-network open5gs --count 3 \
+        --plmn 46009 --start-imsi 460090000000001 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --enb-address 192.168.100.10 --core-address 192.168.100.11 \
+        --apn internet --tac 000001 --imeisv 4370816125816151
+
+# Sequential 2-round registration over GTP-U
+coresimrunner --mode seq-reg --core-network open5gs \
+        --plmn 46009 --imsi 460090000000001 460090000000002 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
+        --gtpu-port 2152
+
+# VoNR dialing: 5G reg + IMS PDU + SIP REGISTER + INVITE call (P-CSCF explicit)
+coresimrunner --mode vonr --core-network open5gs \
+        --plmn 46009 --imsi 460090000000001 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
+        --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
+        --caller-phone 13012345679 --callee-phone 13012345678
+
+# VoNR + SMS over IMS: REGISTER, then send an MO SMS (no voice call)
+coresimrunner --mode vonr --core-network open5gs --skip-call \
+        --plmn 46009 --imsi 460090000000001 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f \
+        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
+        --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
+        --smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678
+```
+
+`--ims-domain` is auto-derived from `--plmn` when omitted; set it only for a
+non-standard home domain. Every option above can equally live in `.env`.
+
+### IMSI configuration (`.env` or command line)
+
+The UE identity is a **full 15-digit IMSI** (`MCC + MNC + MSIN`). It can be set
+either in `.env` or on the command line — the two ways are symmetric, and the
+command line always takes precedence:
+
+| Purpose | `.env` key | Command line |
+|---------|-----------|--------------|
+| Starting IMSI (single UE, or first of a range) | `START_IMSI=460090000000001` | `--start-imsi 460090000000001` |
+| Explicit IMSI list (seq-reg / vonr) | derived from `START_IMSI` + `DEFAULT_SUBSCRIPTION_COUNT` | `--imsi 460090000000001 460090000000002` |
+| Provisioning index / fallback start IMSI | `INITIAL_IMSI_INDEX=1` | `--initial-imsi-index 1` |
+
+Precedence for UE tests: `--start-imsi` (CLI) → `START_IMSI` (`.env`) →
+`INITIAL_IMSI_INDEX` (expanded to a full IMSI using `PLMN`). Every value is
+validated as a 15-digit IMSI matching the `PLMN`.
+
+```bash
+# A) Configure purely from .env  (START_IMSI=460090000000001, PLMN=46009)
+coresimrunner --mode ue-test --count 3 --core-network open5gs
+
+# B) Override the .env IMSI on the command line
+coresimrunner --mode ue-test --count 3 --core-network open5gs \
+        --start-imsi 460090000000005
+
+# C) Explicit IMSI list for seq-reg (no .env IMSI needed)
+coresimrunner --mode seq-reg --core-network open5gs \
+        --imsi 460090000000001 460090000000002
+
+# D) VoNR for a single IMSI given on the command line
+coresimrunner --mode vonr --core-network open5gs --imsi 460090000000001
+```
 
 ### SMS over IMS (TS 24.341)
 

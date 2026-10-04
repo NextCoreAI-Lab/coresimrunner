@@ -59,7 +59,7 @@ from coresimrunner.integration.eNAS import (
     nas_encode, nas_decode, encode_imsi, encode_imei, encode_guti, bcd,
     decode_pdn_address, decode_apn, decode_eps_mobile_identity,
 )
-from coresimrunner.integration.integrated_messages import plmn_bcd_encode
+from coresimrunner.integration.integrated_messages import plmn_bcd_encode, validate_imsi
 import socket as _socket
 
 
@@ -104,7 +104,7 @@ class Integrated4GUE:
     def __init__(self,
                  mcc: str,
                  mnc: str,
-                 imsi_suffix10: str,
+                 imsi: str,
                  enb_ue_s1ap_id: int,
                  enb_address: str,
                  mme_address: str,
@@ -129,8 +129,10 @@ class Integrated4GUE:
         self.opc = unhexlify(opc)
         if op:
             self._calc_opc_from_k_op()
-        self.imsi_suffix10 = imsi_suffix10
-        self.supi = f"{mcc}{mnc}{imsi_suffix10.zfill(10)}"
+        # The IMSI is carried in its full 15-digit form (MCC + MNC + MSIN) and
+        # validated against the PLMN it must belong to.
+        self.imsi = validate_imsi(imsi, mcc + mnc)
+        self.supi = self.imsi
         self.imeisv = imeisv
         self.apn = apn
         self.attach_type = attach_type

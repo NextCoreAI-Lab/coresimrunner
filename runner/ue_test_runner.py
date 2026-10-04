@@ -26,6 +26,7 @@ if CRYPTOMOBILE_PATH not in sys.path:
     sys.path.insert(0, CRYPTOMOBILE_PATH)
 
 from coresimrunner.runner.config_loader import ConfigLoader
+from coresimrunner.integration.integrated_messages import imsi_from_index
 
 
 class UETestRunner:
@@ -63,7 +64,7 @@ class UETestRunner:
             gnb_address: gNodeB IP address
             amf_address: AMF IP address
             number_of_ues: Number of UEs to simulate
-            start_imsi: Starting IMSI suffix (10 digits)
+            start_imsi: Starting full IMSI (15 digits: MCC+MNC+MSIN)
             ki: Subscriber authentication key (hex string)
             opc: Operator ciphered variant (hex string)
             dnn: Data Network Name
@@ -85,7 +86,13 @@ class UETestRunner:
         self.gnb_address = gnb_address or self._get_config_value("GNB_ADDRESS", "172.28.0.6")
         self.amf_address = amf_address
         self.number_of_ues = number_of_ues
-        self.start_imsi = start_imsi or f"{self.config_loader.get_int('INITIAL_IMSI_INDEX', 1):010d}"
+        # IMSI source precedence: explicit arg (already resolved by the CLI) ->
+        # .env START_IMSI (full IMSI) -> INITIAL_IMSI_INDEX expanded via the PLMN.
+        self.start_imsi = (
+            start_imsi
+            or self.config_loader.get("START_IMSI")
+            or imsi_from_index(self.mcc + self.mnc, self.config_loader.get_int('INITIAL_IMSI_INDEX', 1))
+        )
         self.ki = ki or self.config_loader.get("PERMANENT_KEY", "12341234123412341234123412340000")
         self.opc = opc or self.config_loader.get("OPC_VALUE", "71a121bb69baf3c0cc53fb5038a0131f")
         self.dnn = dnn or self._get_config_value("DNN", "internet")
@@ -182,7 +189,7 @@ class UETestRunner:
                 tac=self.tac,
                 gnb_id=self.gnb_id,
                 gnb_nr_cell_id=self.gnb_nr_cell_id,
-                start_suffix10=self.start_imsi,
+                start_imsi=self.start_imsi,
                 number_of_ues=self.number_of_ues,
                 ki=self.ki,
                 opc=self.opc,

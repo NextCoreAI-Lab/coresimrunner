@@ -36,7 +36,7 @@ def test_original_integration():
             opc="E8ED289DEBA952E4283B54E88E6183CA",
             apn="internet",
             number_of_ues=1,
-            start_imsi="0000000001",
+            start_imsi="460990000000001",
             log_level="DEBUG"
         )
         gnb.run()

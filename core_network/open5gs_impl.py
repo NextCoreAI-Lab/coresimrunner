@@ -20,6 +20,10 @@ from tqdm import tqdm
 from loguru import logger
 from coresimrunner.core_network.core_network import CoreNetwork
 from coresimrunner.core_network.pyhss_client import PyHSSClient
+# Full-IMSI construction (TS 23.003): derives the MSIN width from the MNC length
+# instead of hardcoding 10 digits. integrated_messages has no dependency back on
+# core_network, so this cross-package import cannot form a cycle.
+from coresimrunner.integration.integrated_messages import imsi_from_index
 
 
 class Open5GS(CoreNetwork):
@@ -147,7 +151,7 @@ class Open5GS(CoreNetwork):
 
     def _provision_one(self, session: requests.Session, imsi_index: int) -> Tuple[int, bool]:
         """Provision a single subscription (thread-safe via session). Returns (index, success)."""
-        imsi = f"{self.plmn_id}{imsi_index:010d}"
+        imsi = imsi_from_index(self.plmn_id, imsi_index)
         subscription_data = copy.deepcopy(self.subscription_template)
         subscription_data["imsi"] = imsi
         # Assign a unique MSISDN derived from the IMSI index instead of
@@ -195,7 +199,7 @@ class Open5GS(CoreNetwork):
         Deletion order: PyHSS IMS data first (ims_subscriber -> subscriber -> auc),
         then the Open5GS WebUI subscriber.
         """
-        imsi = f"{self.plmn_id}{imsi_index:010d}"
+        imsi = imsi_from_index(self.plmn_id, imsi_index)
         # Delete PyHSS IMS data first
         if self.enable_ims and self.pyhss:
             self.pyhss.delete_subscriber(imsi)

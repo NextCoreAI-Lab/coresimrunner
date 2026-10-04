@@ -27,6 +27,9 @@ from coresimrunner.core_network.core_network_factory import create_core_network
 from coresimrunner.runner.ue_test_runner import UETestRunner
 from coresimrunner.integration.integrated_4g_gnb import Integrated4GGNB
 from coresimrunner.integration.integrated_4g_ue import _format_sgw_addr, _format_teid
+from coresimrunner.integration.integrated_messages import (
+    build_imsi, imsi_from_index, msin_of, validate_imsi,
+)
 from coresimrunner.runner.sequential_reg_runner import SequentialRegRunner
 from coresimrunner.ims.vonr_session import VoNRSessionRunner
 
@@ -76,6 +79,24 @@ def provision_subscriptions(count: int, core_network_type: str, delete: bool = F
         return False
 
 
+def _resolve_start_imsi(args, config_loader, plmn):
+    """Resolve the starting full IMSI (15 digits) used for UE testing.
+
+    Configuration precedence (highest first):
+      1. CLI  --start-imsi <full IMSI>
+      2. .env START_IMSI=<full IMSI>
+      3. .env INITIAL_IMSI_INDEX, expanded to a full IMSI using the PLMN
+
+    Whichever source wins, the value is validated as a full 15-digit IMSI whose
+    prefix matches ``plmn``. This keeps the .env and command-line configuration
+    paths symmetric: both accept a complete IMSI, and the command line wins.
+    """
+    raw = getattr(args, "start_imsi", None) or config_loader.get("START_IMSI")
+    if raw:
+        return validate_imsi(raw, plmn)
+    return imsi_from_index(plmn, config_loader.get_int("INITIAL_IMSI_INDEX", 1))
+
+
 def run_5g_test(args, config_loader):
     """
     Run 5G UE registration and PDU session establishment test.
@@ -89,7 +110,7 @@ def run_5g_test(args, config_loader):
         mnc = plmn[3:]
         ki = args.ki or config_loader.get("PERMANENT_KEY", "12341234123412341234123412340000")
         opc = args.opc or config_loader.get("OPC_VALUE", "71a121bb69baf3c0cc53fb5038a0131f")
-        start_imsi = args.start_imsi or f"{network_config.get('initial_imsi_index', 1):010d}"
+        start_imsi = _resolve_start_imsi(args, config_loader, plmn)
         gnb_address = args.gnb_address or config_loader.get("GNB_ADDRESS", "192.168.55.9")
         amf_address = args.core_address or config_loader.get_core_address()
         dnn = args.dnn or config_loader.get("DNN", "internet")
@@ -161,14 +182,14 @@ def run_seq_reg(args, config_loader):
         gnb_nr_cell_id = config_loader.get_int("GNB_NR_CELL_ID", 1)
         log_level = args.log_level or config_loader.get("LOG_LEVEL", "INFO")
 
-        # Build IMSI list: from --imsi args or from start_imsi + count
+        # Build IMSI list: from --imsi args (full IMSIs) or from a start IMSI + count
         if hasattr(args, 'imsi') and args.imsi:
-            imsi_list = args.imsi
+            imsi_list = [validate_imsi(x, plmn) for x in args.imsi]
         else:
-            start_imsi = args.start_imsi or f"{network_config.get('initial_imsi_index', 1):010d}"
-            count = args.count if args.count is not None else 2
-            start_val = int(start_imsi)
-            imsi_list = [f"{start_val + i:010d}" for i in range(count)]
+            start_imsi = _resolve_start_imsi(args, config_loader, plmn)
+            start_msin = int(msin_of(start_imsi, plmn))
+            count = args.count if args.count is not None else config_loader.get_int("DEFAULT_SUBSCRIPTION_COUNT", 2)
+            imsi_list = [build_imsi(plmn, str(start_msin + i)) for i in range(count)]
 
         # Slice config
         slices_config = config_loader.get("SLICES", '{"SST": 1}')
@@ -240,12 +261,13 @@ def run_vonr(args, config_loader):
         tac = args.tac or config_loader.get("TAC", "000001")
         log_level = args.log_level or config_loader.get("LOG_LEVEL", "INFO")
 
-        # IMSI
+        # IMSI (single UE). --imsi uses nargs='+' so it arrives as a list; take the
+        # first entry. Otherwise fall back to --start-imsi / .env START_IMSI /
+        # INITIAL_IMSI_INDEX via the shared resolver. All are full 15-digit IMSIs.
         if hasattr(args, 'imsi') and args.imsi:
-            imsi_suffix = args.imsi
+            imsi = validate_imsi(args.imsi[0], plmn)
         else:
-            start_imsi = args.start_imsi or f"{config_loader.get_int('INITIAL_IMSI_INDEX', 1):010d}"
-            imsi_suffix = start_imsi
+            imsi = _resolve_start_imsi(args, config_loader, plmn)
 
         # Slice config
         slices_config = config_loader.get("SLICES", '{"SST": 1}')
@@ -275,7 +297,7 @@ def run_vonr(args, config_loader):
         print(f"  VoNR IMS Session Establishment")
         print(f"{'='*70}")
         print(f"  PLMN:       {plmn} (MCC={mcc}, MNC={mnc})")
-        print(f"  IMSI:       {mcc}{mnc}{imsi_suffix.zfill(10)}")
+        print(f"  IMSI:       {imsi}")
         print(f"  gNB:        {gnb_address}")
         print(f"  AMF:        {amf_address}")
         print(f"  UPF:        {upf_ip}")
@@ -292,7 +314,7 @@ def run_vonr(args, config_loader):
         runner = VoNRSessionRunner(
             mcc=mcc,
             mnc=mnc,
-            imsi_suffix10=imsi_suffix,
+            imsi=imsi,
             ki=ki,
             opc=opc,
             gnb_address=gnb_address,
@@ -333,7 +355,7 @@ def run_4g_test(args, config_loader):
         mnc = plmn[3:]
         ki = args.ki or config_loader.get("PERMANENT_KEY", "12341234123412341234123412340000")
         opc = args.opc or config_loader.get("OPC_VALUE", "71a121bb69baf3c0cc53fb5038a0131f")
-        start_imsi = args.start_imsi or f"{network_config.get('initial_imsi_index', 1):010d}"
+        start_imsi = _resolve_start_imsi(args, config_loader, plmn)
         
         # Read 4G-specific parameters from .env (fallback to sensible defaults)
         enb_address = args.enb_address or config_loader.get("ENB_ADDRESS", "192.168.55.9")
@@ -451,6 +473,7 @@ _CLI_ENV_MAPPING = {
     "password": "PASSWORD",
     "api_token": "API_TOKEN",
     "initial_imsi_index": "INITIAL_IMSI_INDEX",
+    "start_imsi": "START_IMSI",
     "gnb_address": "GNB_ADDRESS",
     "gnb_nr_cell_id": "GNB_NR_CELL_ID",
     "slices": "SLICES",
@@ -524,19 +547,25 @@ Examples:
   %(prog)s --mode 4g-test --count 10 --core-network open5gs --enb-address 192.168.55.9 --core-address 192.168.55.53
   
   # Run sequential 2-round registration with GTP-U encapsulation
-  %(prog)s --mode seq-reg --imsi 0000000001 0000000002 --core-network free5gc --gnb-address 192.168.55.9 --core-address 192.168.55.211
+  %(prog)s --mode seq-reg --imsi 460090000000001 460090000000002 --core-network free5gc --gnb-address 192.168.55.9 --core-address 192.168.55.211
 
-  # Run VoNR IMS session (REGISTER + INVITE via GTP-U to P-CSCF)
-  %(prog)s --mode vonr --imsi 0000000001 --gnb-address 192.168.55.9 --core-address 192.168.55.53 --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21
+  # Run VoNR IMS session: 5G reg + IMS PDU + SIP REGISTER + INVITE call.
+  # Full dialing options shown; --ims-domain is auto-derived from --plmn.
+  %(prog)s --mode vonr --core-network open5gs \\
+      --plmn 46009 --imsi 460090000000001 \\
+      --ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f \\
+      --gnb-address 192.168.55.9 --core-address 192.168.55.53 \\
+      --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21 --pcscf-port 5060 \\
+      --caller-phone 13012345679 --callee-phone 13012345678
 
   # VoNR REGISTER only (no call)
-  %(prog)s --mode vonr --skip-call --imsi 0000000001
+  %(prog)s --mode vonr --skip-call --imsi 460090000000001
 
   # REGISTER + SMS over IMS (TS 24.341), no voice call
-  %(prog)s --mode vonr --skip-call --imsi 0000000001 --smsc 13012345600 --sms-text "Hello IMS"
+  %(prog)s --mode vonr --skip-call --imsi 460090000000001 --smsc 13012345600 --sms-text "Hello IMS"
 
   # REGISTER + VoNR call + SMS in one session
-  %(prog)s --mode vonr --imsi 0000000001 --smsc 13012345600 --sms-text "Hi" --sms-dest 13012345678
+  %(prog)s --mode vonr --imsi 460090000000001 --smsc 13012345600 --sms-text "Hi" --sms-dest 13012345678
 
   # Run with an explicit .env file (any .env key can also be overridden via CLI)
   %(prog)s --env-file /path/to/my.env --mode ue-test --core-network open5gs
@@ -725,7 +754,9 @@ Examples:
     # Common test arguments
     parser.add_argument(
         "--start-imsi",
-        help="Starting IMSI suffix (10 digits, e.g., 0000000001)",
+        help="Starting full IMSI (15 digits: MCC+MNC+MSIN, e.g., 460090000000001). "
+             "Overrides .env START_IMSI; when both are unset it is derived from "
+             "INITIAL_IMSI_INDEX.",
         type=str,
         default=None
     )
@@ -764,7 +795,9 @@ Examples:
     # Sequential registration arguments
     parser.add_argument(
         "--imsi",
-        help="List of IMSI suffixes (10 digits each) for seq-reg mode, e.g. --imsi 0000000001 0000000002",
+        help="List of full IMSIs (15 digits each) for seq-reg/vonr mode, "
+             "e.g. --imsi 460090000000001 460090000000002. Overrides .env START_IMSI; "
+             "when unset, the list is derived from the resolved start IMSI plus --count.",
         nargs='+',
         type=str,
         default=None

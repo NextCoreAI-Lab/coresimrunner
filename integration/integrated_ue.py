@@ -49,7 +49,7 @@ class IntegratedUE:
     def __init__(self, 
                  mcc: str,
                  mnc: str,
-                 imsi_suffix10: str,
+                 imsi: str,
                  ran_ue_ngap_id: int,
                  gnb_nr_cell_id: int,
                  gnb_address: str,
@@ -71,7 +71,7 @@ class IntegratedUE:
         Args:
             mcc: Mobile Country Code
             mnc: Mobile Network Code
-            imsi_suffix10: IMSI suffix (10 digits)
+            imsi: Full IMSI (15 digits: MCC + MNC + MSIN)
             ran_ue_ngap_id: RAN UE NGAP ID
             gnb_nr_cell_id: NR Cell ID
             gnb_address: gNodeB address
@@ -96,12 +96,18 @@ class IntegratedUE:
         self.opc = bytes.fromhex(opc)
         if op:
             self._calc_opc_from_k_op()
-        self.imsi_suffix10 = imsi_suffix10
-        self.supi = f"{mcc}{mnc}{imsi_suffix10.zfill(10)}"
-        self.imeisv = imeisv
-        
         # Import utility functions
-        from coresimrunner.integration.integrated_messages import plmn_bcd_encode
+        from coresimrunner.integration.integrated_messages import (
+            plmn_bcd_encode, validate_imsi,
+        )
+
+        # The IMSI is carried in its full 15-digit form. Validating it against
+        # the PLMN here means a mismatched --imsi/--plmn pair fails immediately
+        # instead of being rejected by the core part-way through registration.
+        self.imsi = validate_imsi(imsi, mcc + mnc)
+        self.supi = self.imsi
+        self.imeisv = imeisv
+
         self.plmn_bcd = plmn_bcd_encode(self.mcc + self.mnc)
         
         self.dnn = dnn.encode() if isinstance(dnn, str) else dnn
@@ -818,9 +824,9 @@ class IntegratedUE:
         import socket as sock
         
         # Build NAS Registration Request
-        from coresimrunner.integration.integrated_messages import fgmm_registration_request_message, plmn_bcd_decode
+        from coresimrunner.integration.integrated_messages import fgmm_registration_request_message, plmn_bcd_decode, msin_of
         plmn = plmn_bcd_decode(self.plmn_bcd)
-        msin = self.supi[-10:]
+        msin = msin_of(self.supi, plmn)
         nas_pdu = fgmm_registration_request_message(
             msin=msin, plmn=plmn, nssai=[self.slices]
         )
@@ -842,4 +848,4 @@ class IntegratedUE:
         return gtpu_packet
     
     def __repr__(self):
-        return f"IntegratedUE(imsi={self.imsi_suffix10}, ran_ue_ngap_id={self.ran_ue_ngap_id}, amf_ue_ngap_id={self.amf_ue_ngap_id})"
+        return f"IntegratedUE(imsi={self.supi}, ran_ue_ngap_id={self.ran_ue_ngap_id}, amf_ue_ngap_id={self.amf_ue_ngap_id})"

@@ -41,7 +41,7 @@ def test_basic_functionality():
         ue = IntegratedUE(
             mcc="460",
             mnc="99", 
-            imsi_suffix10="0000000001",
+            imsi="460990000000001",
             ran_ue_ngap_id=1,
             gnb_nr_cell_id=1,
             gnb_address="127.0.0.1",
@@ -79,7 +79,7 @@ def test_full_registration_flow():
             amf_address="127.0.0.1",
             amf_port=38412,
             number_of_ues=1,
-            start_suffix10="0000000001",
+            start_imsi="460990000000001",
             ki="12341234123412341234123412340000",
             opc="71a121bb69baf3c0cc53fb5038a0131f",
             dnn="internet",

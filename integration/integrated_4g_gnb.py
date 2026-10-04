@@ -44,6 +44,9 @@ from coresimrunner.integration.integrated_4g_ue import Integrated4GUE
 from coresimrunner.integration.integrated_4g_messages import (
     return_plmn_s1ap, S1SetupRequest, S1SetupResponseProcessing,
 )
+from coresimrunner.integration.integrated_messages import (
+    build_imsi, default_imsi, msin_of, validate_imsi,
+)
 
 
 class Integrated4GGNB:
@@ -71,7 +74,7 @@ class Integrated4GGNB:
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
                  apn: str = "internet",
                  number_of_ues: int = 1,
-                 start_imsi: str = "0000000001",
+                 start_imsi: Optional[str] = None,
                  imeisv: str = "4370816125816151",
                  op: bool = False,
                  attach_type: int = 1,
@@ -227,20 +230,26 @@ class Integrated4GGNB:
 
     def _create_ues(self):
         """Create UE instances and queue Initial UE Messages."""
-        start_imsi_int = int(self.start_imsi)
-        logger.info(f"Creating {self.number_of_ues} UEs starting from IMSI suffix {self.start_imsi}")
+        # IMSIs are handled in full 15-digit form (MCC + MNC + MSIN). The PLMN is
+        # fixed for this eNB, so sequential UEs increment only the MSIN, whose
+        # width follows the MNC length rather than being hardcoded to 10.
+        plmn = self.plmn
+        start_imsi = validate_imsi(self.start_imsi, plmn) if self.start_imsi else default_imsi(plmn)
+        start_msin = int(msin_of(start_imsi, plmn))
+        logger.info(f"Creating {self.number_of_ues} UEs starting from IMSI {start_imsi}")
 
         for idx in range(self.number_of_ues):
-            imsi = str(start_imsi_int + idx).zfill(10)
+            ueid = start_msin + idx
+            imsi = build_imsi(plmn, str(ueid))
             enb_ue_s1ap_id = 1000 + idx
 
             # Generate IMEISV for this UE
-            current_imeisv = '{:016d}'.format(start_imsi_int + idx)
+            current_imeisv = '{:016d}'.format(ueid)
 
             ue = Integrated4GUE(
                 mcc=self.mcc,
                 mnc=self.mnc,
-                imsi_suffix10=imsi,
+                imsi=imsi,
                 enb_ue_s1ap_id=enb_ue_s1ap_id,
                 enb_address=self.enb_ip,
                 mme_address=self.mme_ip,
@@ -493,7 +502,7 @@ if __name__ == "__main__":
         enb_ip="192.168.55.9",
         mme_ip="192.168.55.53",
         number_of_ues=2,
-        start_imsi="1234567890",
+        start_imsi="460991234567890",
     )
     gnb.run()
 
