@@ -7,7 +7,6 @@ into CoreSimRunner, enabling multi-UE concurrent testing capabilities.
 """
 
 import sys
-import os
 import time
 import threading
 import queue
@@ -15,17 +14,8 @@ import json
 from typing import List, Dict, Optional
 from loguru import logger
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
-from coresimrunner.config_loader import ConfigLoader
+from coresimrunner.runner.config_loader import ConfigLoader
+from coresimrunner.integration.integrated_messages import imsi_from_index
 
 
 class UETestRunner:
@@ -48,13 +38,13 @@ class UETestRunner:
                  opc: str = None,
                  dnn: str = None,
                  amf_port: int = 38412,
+                 slices: dict = None,
                  sst: int = None,
                  sd: Optional[int] = None,
                  tac: str = "000001",
                  gnb_id: int = 513,
                  gnb_nr_cell_id: int = None,
-                 log_level: str = "INFO",
-                 ue_init_delay: float = 0.3):
+                 log_level: str = "INFO"):
         """
         Initialize the UE test runner.
         
@@ -64,13 +54,14 @@ class UETestRunner:
             gnb_address: gNodeB IP address
             amf_address: AMF IP address
             number_of_ues: Number of UEs to simulate
-            start_imsi: Starting IMSI suffix (10 digits)
+            start_imsi: Starting full IMSI (15 digits: MCC+MNC+MSIN)
             ki: Subscriber authentication key (hex string)
             opc: Operator ciphered variant (hex string)
             dnn: Data Network Name
             amf_port: AMF SCTP port (default: 38412)
             sst: Slice/Service Type
             sd: Slice Differentiator (optional)
+            slices: Full slice config dict (e.g. {"SST": 1} without an SD); wins over the .env SLICES value so per-deployment NGSetup S_NSSAI stays consistent
             tac: Tracking Area Code
             gnb_id: gNodeB ID
             gnb_nr_cell_id: NR Cell ID
@@ -86,32 +77,46 @@ class UETestRunner:
         self.gnb_address = gnb_address or self._get_config_value("GNB_ADDRESS", "172.28.0.6")
         self.amf_address = amf_address
         self.number_of_ues = number_of_ues
-        self.start_imsi = start_imsi or f"{self.config_loader.get_int('INITIAL_IMSI_INDEX', 1):010d}"
+        # IMSI source precedence: explicit arg (already resolved by the CLI) ->
+        # .env START_IMSI (full IMSI) -> INITIAL_IMSI_INDEX expanded via the PLMN.
+        self.start_imsi = (
+            start_imsi
+            or self.config_loader.get("START_IMSI")
+            or imsi_from_index(self.mcc + self.mnc, self.config_loader.get_int('INITIAL_IMSI_INDEX', 1))
+        )
         self.ki = ki or self.config_loader.get("PERMANENT_KEY", "12341234123412341234123412340000")
         self.opc = opc or self.config_loader.get("OPC_VALUE", "71a121bb69baf3c0cc53fb5038a0131f")
-        self.dnn = dnn or self._get_config_value("DNN") or self._get_config_value("DATA_NETWORK_NAME", "internet")
+        self.dnn = dnn or self._get_config_value("DNN", "internet")
         self.amf_port = amf_port
         self.tac = tac
         self.gnb_id = gnb_id
         self.gnb_nr_cell_id = gnb_nr_cell_id or self.config_loader.get_int("GNB_NR_CELL_ID", 1)
         self.log_level = log_level
-        self.ue_init_delay = ue_init_delay
         
         # IMS (DNN2) configuration
         ims_val = self._get_config_value("ENABLE_IMS", "false")
         self.enable_ims = ims_val.lower() in ('true', '1', 'yes')
         
-        # Handle SLICES configuration from .env
-        slices_config = self._get_config_value("SLICES", '{"SST": 1}')
-        try:
-            self.slices = json.loads(slices_config.replace("'", '"'))
-        except (json.JSONDecodeError, ValueError):
-            # Fallback to default if parsing fails
-            self.slices = {"SST": 1}
-        
-        # Normalize SD: convert hex string (e.g. "010203") to integer
-        if "SD" in self.slices and isinstance(self.slices["SD"], str):
-            self.slices["SD"] = int(self.slices["SD"], 16)
+        # Handle SLICES configuration: explicit argument wins over .env so
+        # an SD-less slice (e.g. Open5GS) can be expressed from the CLI
+        if slices is not None:
+            self.slices = dict(slices)
+            try:
+                if "SD" in self.slices and isinstance(self.slices["SD"], str):
+                    self.slices["SD"] = int(self.slices["SD"], 16)
+            except ValueError:
+                # A malformed explicit SD must not abort the run
+                self.slices["SD"] = None
+        else:
+            slices_config = self._get_config_value("SLICES", '{"SST": 1}')
+            try:
+                self.slices = json.loads(slices_config.replace("'", '"'))
+                # Normalize SD: convert hex string (e.g. "010203") to integer
+                if "SD" in self.slices and isinstance(self.slices["SD"], str):
+                    self.slices["SD"] = int(self.slices["SD"], 16)
+            except (json.JSONDecodeError, ValueError):
+                # Fallback to default if parsing fails
+                self.slices = {"SST": 1}
         
         # Override SST/SD if explicitly provided
         if sst is not None:
@@ -131,14 +136,6 @@ class UETestRunner:
         
         # Configure logger
         self._setup_logger()
-
-    def close(self):
-        """Explicitly close the gNB connection (called by API stop endpoint)."""
-        if self.gnb:
-            try:
-                self.gnb.close()
-            except Exception as e:
-                logger.error(f"Error closing gNB: {e}")
 
     def _get_config_value(self, key: str, default: str = None) -> str:
         """Get configuration value from .env file with proper handling of quoted strings."""
@@ -163,15 +160,13 @@ class UETestRunner:
             format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
         )
     
-    def run_test(self, cancel_event=None, action=None, keep_alive=False) -> bool:
+    def run_test(self, cancel_event=None, action=None) -> bool:
         """
         Execute the multi-UE concurrent registration and PDU session test.
         
         Args:
             cancel_event: threading.Event — when set, aborts the test immediately.
             action: Optional action after registration+PDU: 'deregister', 'release-pdu', 'service-request'
-            keep_alive: If True, do NOT close the gNB socket after test completes
-                        (required when the API server needs to send further UE actions).
         
         Returns:
             bool: True if all UEs successfully registered and established PDU sessions
@@ -194,14 +189,13 @@ class UETestRunner:
                 tac=self.tac,
                 gnb_id=self.gnb_id,
                 gnb_nr_cell_id=self.gnb_nr_cell_id,
-                start_suffix10=self.start_imsi,
+                start_imsi=self.start_imsi,
                 number_of_ues=self.number_of_ues,
                 ki=self.ki,
                 opc=self.opc,
                 dnn=self.dnn,
                 logging_level=self.log_level,
-                enable_ims=self.enable_ims,
-                ue_init_delay=self.ue_init_delay
+                enable_ims=self.enable_ims
             )
             
             # Start the test
@@ -257,9 +251,8 @@ class UETestRunner:
             traceback.print_exc()
             return False
         finally:
-            # Cleanup: only close the socket if NOT being kept alive for
-            # subsequent UE actions (e.g. release-pdu, deregister, user-inactivity).
-            if not keep_alive and self.gnb:
+            # Cleanup
+            if self.gnb:
                 try:
                     self.gnb.close()
                 except:

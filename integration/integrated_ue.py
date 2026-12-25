@@ -7,22 +7,12 @@ providing enhanced multi-UE concurrent registration and PDU session establishmen
 """
 
 import sys
-import os
 import time
 import threading
 from typing import List, Tuple, Optional
 from loguru import logger
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 try:
     from Crypto.Cipher import AES
     from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
@@ -49,7 +39,7 @@ class IntegratedUE:
     def __init__(self, 
                  mcc: str,
                  mnc: str,
-                 imsi_suffix10: str,
+                 imsi: str,
                  ran_ue_ngap_id: int,
                  gnb_nr_cell_id: int,
                  gnb_address: str,
@@ -71,7 +61,7 @@ class IntegratedUE:
         Args:
             mcc: Mobile Country Code
             mnc: Mobile Network Code
-            imsi_suffix10: IMSI suffix (10 digits)
+            imsi: Full IMSI (15 digits: MCC + MNC + MSIN)
             ran_ue_ngap_id: RAN UE NGAP ID
             gnb_nr_cell_id: NR Cell ID
             gnb_address: gNodeB address
@@ -96,12 +86,18 @@ class IntegratedUE:
         self.opc = bytes.fromhex(opc)
         if op:
             self._calc_opc_from_k_op()
-        self.imsi_suffix10 = imsi_suffix10
-        self.supi = f"{mcc}{mnc}{imsi_suffix10.zfill(10)}"
-        self.imeisv = imeisv
-        
         # Import utility functions
-        from coresimrunner.integration.integrated_messages import plmn_bcd_encode
+        from coresimrunner.integration.integrated_messages import (
+            plmn_bcd_encode, validate_imsi,
+        )
+
+        # The IMSI is carried in its full 15-digit form. Validating it against
+        # the PLMN here means a mismatched --imsi/--plmn pair fails immediately
+        # instead of being rejected by the core part-way through registration.
+        self.imsi = validate_imsi(imsi, mcc + mnc)
+        self.supi = self.imsi
+        self.imeisv = imeisv
+
         self.plmn_bcd = plmn_bcd_encode(self.mcc + self.mnc)
         
         self.dnn = dnn.encode() if isinstance(dnn, str) else dnn
@@ -135,15 +131,27 @@ class IntegratedUE:
         
         # PDU session information
         self.gtp_teid = None
+        self.dnn_gtp_teid = None
         self.dnn_ipv4 = None
         self.dnn_ipv6 = None
+        self.upf_ip = None  # UPF N3 tunnel endpoint IP
         self.dnn_internet_qos = None
         self.dnn_internet_pdu_sess_id = None
         self.dnn2_ipv4 = None
         self.dnn2_ipv6 = None
+        self.dnn2_upf_ip = None  # IMS UPF N3 tunnel endpoint learned from NGAP
         self.dnn2_ims_qos = None
         self.dnn2_ims_pdu_sess_id = None
         self.ue_5g_guti = None
+        
+        # Round 1 captured session info (for GTP-U encapsulation in round 2)
+        self.round1_ipv4 = None
+        self.round1_teid = None
+        self.round1_upf_ip = None
+
+        # Registration failure tracking
+        self.registration_rejected = False
+        self.registration_reject_cause = None
         
         # Session status flags
         self.registered = False
@@ -151,22 +159,18 @@ class IntegratedUE:
         self.dnn2_ims_connected = False
         self.ue_release_enabled = True
         self.context_released = False  # Set True when UEContextReleaseCommand processed
+        self.pending_dnn2_request = False  # DNN2 PDU request deferred until N2 context is re-established
         self.service_accepted = False   # Set True when Service Accept received after Service Request
         self.paging_received = False     # Set True when Paging received from AMF (for Open5GS service request flow)
         self.session_info = {}
-        
-        # Precise timing events — signaled by the acceptor thread when state changes
-        self.deregister_event = threading.Event()       # set when registered becomes False
-        self.pdu_release_event = threading.Event()      # set when dnn_internet_connected becomes False
-        self.service_accept_event = threading.Event()   # set when service_accepted becomes True
-        self.context_release_event = threading.Event()  # set when context_released becomes True
-        self.paging_event = threading.Event()           # set when paging_received becomes True
-        self.pdu_establish_event = threading.Event()    # set when dnn_internet_connected becomes True
         
         # Latency tracking - protocol phase timestamps
         self.t_start = None        # Initial UE Message sent (RRC + Registration Request)
         self.t_rrc = None          # First DL NAS response (AMF reachable)
         self.t_auth_sec = None     # Security Mode Complete sent
+        # UL NAS COUNT sequence number (TS 24.501): SMC Complete uses 0 with
+        # the new security context, every following uplink message increments.
+        self.ul_nas_seqn = 0
         self.t_registered = None   # Registration Accept received
         self.t_dnn1_done = None    # DNN1 (internet) PDU session established
         self.t_dnn2_done = None    # DNN2 (ims) PDU session established
@@ -196,10 +200,21 @@ class IntegratedUE:
         procedureCode = ProcedureCode(pdu_dict['procedureCode'])
         message_type = None
         
-        # Extract message type for non-location reporting messages
-        if procedureCode != ProcedureCode.ID_LOCATION_REPORTING_CONTROL and procedureCode != ProcedureCode.ID_UE_CONTEXT_RELEASE:
+        # Extract message type for non-location reporting messages.
+        # For ID_INITIAL_CONTEXT_SETUP a None message_type does NOT abort:
+        # free5gc delivers the PDU Session Establishment Accept inside a second
+        # ICS Request whose ciphered NAS cannot be classified here, so the ICS
+        # branch falls through to its else-clause which parses the NGAP IEs.
+        if procedureCode not in (ProcedureCode.ID_LOCATION_REPORTING_CONTROL,
+                                 ProcedureCode.ID_UE_CONTEXT_RELEASE):
             message_type = self._extract_message_type(pdu_dict)
-            if message_type is None:
+            # ICS and PDU Session Resource Release carry 5GSM NAS (e.g. a PDU
+            # Accept / Release Command) that this classifier cannot name; they
+            # are dispatched on the procedure code alone, so a None message
+            # type must not abort them.
+            if (message_type is None
+                    and procedureCode not in (ProcedureCode.ID_INITIAL_CONTEXT_SETUP,
+                                              ProcedureCode.ID_PDU_SESSION_RESOURCE_RELEASE)):
                 return self, []
         
         messages = []
@@ -236,6 +251,8 @@ class IntegratedUE:
                     )
                     messages.append(message)
                     self.t_auth_sec = time.time()
+                    # SMC Complete consumed UL Seqn 0 of the new security context
+                    self.ul_nas_seqn = 1
                     
                 elif message_type == MessageType.CONFIGURATION_UPDATE_COMMNAD:
                     # Handle Configuration Update Command
@@ -251,8 +268,31 @@ class IntegratedUE:
                     # so that UEContextReleaseComplete is sent before connection closes.
                     self.dnn_internet_connected = False
                     self.dnn2_ims_connected = False
-                    self.pdu_release_event.set()
-                    logger.info(f"✓ UE {self.supi} deregistration accepted by network")
+                    logger.info(f"\u2713 UE {self.supi} deregistration accepted by network")
+
+                elif message_type == MessageType.REGISTRATION_REJECT:
+                    # Handle Registration Reject (NAS type 0x44)
+                    # Extract 5GMM cause from NAS-PDU
+                    nas_pdu = None
+                    for ie in pdu_dict['value'][1]['protocolIEs']:
+                        if ie['value'][0] == 'NAS-PDU':
+                            nas_pdu = ie['value'][1]
+                            break
+                    cause_val = None
+                    if nas_pdu and len(nas_pdu) >= 4:
+                        # Try both plain and security-protected NAS formats
+                        if nas_pdu[1] == 0:  # plain (no security)
+                            cause_val = nas_pdu[3] if len(nas_pdu) > 3 else None
+                        else:
+                            # Security-protected: EPD(1)+SecHdr(1)+MAC(8)+SeqNo(1)+EPD(1)+SecHdr(1)+Type(1)+Cause(1)
+                            offset = 14  # skip security wrapper
+                            if len(nas_pdu) > offset:
+                                cause_val = nas_pdu[offset]
+                    self.registration_rejected = True
+                    self.registration_reject_cause = cause_val
+                    nas_hex = nas_pdu.hex() if nas_pdu else 'N/A'
+                    logger.error(f"\u2717 UE {self.supi} REGISTRATION REJECTED by AMF! "
+                                f"5GMM cause={cause_val}, NAS-PDU={nas_hex}")
                     
                 elif message_type == MessageType.SERVICE_ACCEPT:
                     # Handle Service Accept via DownlinkNASTransport (proc 4)
@@ -269,9 +309,19 @@ class IntegratedUE:
                             if new_amf_id is not None:
                                 self.amf_ue_ngap_id = new_amf_id
                     self.service_accepted = True
-                    self.service_accept_event.set()
                     self.registered = True
                     self.context_released = False
+                    # N2 association re-established; flush the deferred DNN2 PDU request
+                    if self.pending_dnn2_request:
+                        self.pending_dnn2_request = False
+                        logger.info(f"UE {self.supi} sending deferred DNN2 (ims) PDU request after Service Accept")
+                        messages.append(self.send_pdusession_establishment_request(self.dnn2, pdu_sess_id=2))
+                    # If the internet session never completed (its pre-release
+                    # PDU request was discarded by the AMF on context release),
+                    # re-request it now that the N2 is back.
+                    if self.dnn_gtp_teid is None and not self.dnn_internet_connected:
+                        logger.info(f"UE {self.supi} re-sending internet PDU request after Service Accept")
+                        messages.append(self.send_pdusession_establishment_request(self.dnn, pdu_sess_id=1))
                     logger.info(f"\u2713 UE {self.supi} service request accepted (via DownlinkNASTransport)")
 
                 elif message_type == MessageType.PDU_SESSION_RELEASE_COMMAND:
@@ -310,11 +360,9 @@ class IntegratedUE:
                     logger.info(f"UE {self.supi} received PDU Session Release Command (via DownlinkNASTransport) for session {pdu_sess_id}")
                     if pdu_sess_id == self.dnn_internet_pdu_sess_id:
                         self.dnn_internet_connected = False
-                        self.pdu_release_event.set()
                         logger.info(f"[PDU Release] Set dnn_internet_connected = False")
                     elif pdu_sess_id == self.dnn2_ims_pdu_sess_id:
                         self.dnn2_ims_connected = False
-                        self.pdu_release_event.set()
                     self.ue_state = self.ue_state & ~0x8
 
                     # Send PDU Session Release Complete via UplinkNASTransport
@@ -322,46 +370,45 @@ class IntegratedUE:
                         self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc,
                         self.plmn_bcd, self.tac, self.ciphAlgo, self.ntegAlgo,
                         self.gnb_nr_cell_id, self.ran_ue_ngap_id,
-                        pdu_sess_id=pdu_sess_id
+                        pdu_sess_id=pdu_sess_id,
+                        seqn=self.ul_nas_seqn
                     )
+                    self.ul_nas_seqn += 1
                     messages.append(msg)
                     logger.info(f"\u2713 UE {self.supi} PDU session {pdu_sess_id} released (via DownlinkNASTransport)")
                     
             elif procedureCode == ProcedureCode.ID_INITIAL_CONTEXT_SETUP:
+                _ie_names = [ie['value'][0] for ie in pdu_dict['value'][1]['protocolIEs']]
+                logger.info(f"ICS received (message_type={message_type}): IEs={_ie_names}")
                 if message_type == MessageType.REGISTRATION_ACCEPT:
                     # Handle Registration Accept
                     from coresimrunner.integration.integrated_messages import InitialContextSetupRequestMessage, InitialContextSetupResponseMessage, RegistrationCompleteMessage
                     self.ue_5g_guti = InitialContextSetupRequestMessage(pdu_dict)
                     self.ue_state = self.ue_state | 0x4
-                                
-                    # Always send Initial Context Setup Response (NGAP-level acknowledgment)
+                    self.registered = True
+                    self.t_registered = time.time()
+                    
+                    # Send Initial Context Setup Response
                     message = InitialContextSetupResponseMessage(
                         self.amf_ue_ngap_id, ran_ue_ngap_id=self.ran_ue_ngap_id
                     )
                     messages.append(message)
-                                
-                    if not self.registered:
-                        # First Registration Accept — full flow
-                        self.registered = True
-                        self.t_registered = time.time()
-                                    
-                        # Send Registration Complete
-                        message = RegistrationCompleteMessage(
-                            self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc, 
-                            self.plmn_bcd, tac=self.tac, ciphAlgo=self.ciphAlgo, 
-                            ntegAlgo=self.ntegAlgo, ran_ue_ngap_id=self.ran_ue_ngap_id
-                        )
-                        messages.append(message)
-                                    
-                        # Initiate PDU Session Establishment for internet DNN
-                        message = self.send_pdusession_establishment_request(self.dnn, pdu_sess_id=1)
-                        messages.append(message)
-                                    
-                        logger.info(f"\u2713 UE {self.supi} registered successfully")
-                    else:
-                        # Duplicate/retransmitted Registration Accept (e.g. AMF T3550 retransmit)
-                        # Only send InitialContextSetupResponse, skip Registration Complete + PDU
-                        logger.info(f"UE {self.supi} ignoring retransmitted Registration Accept (already registered)")
+                    
+                    # Send Registration Complete
+                    message = RegistrationCompleteMessage(
+                        self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc, 
+                        self.plmn_bcd, tac=self.tac, ciphAlgo=self.ciphAlgo, 
+                        ntegAlgo=self.ntegAlgo, ran_ue_ngap_id=self.ran_ue_ngap_id,
+                        seqn=self.ul_nas_seqn
+                    )
+                    self.ul_nas_seqn += 1
+                    messages.append(message)
+                    
+                    # Initiate PDU Session Establishment for internet DNN
+                    message = self.send_pdusession_establishment_request(self.dnn, pdu_sess_id=1)
+                    messages.append(message)
+                    
+                    logger.info(f"✓ UE {self.supi} registered successfully")
                     
                 elif message_type == MessageType.SERVICE_ACCEPT:
                     # Handle Service Accept (arrives via InitialContextSetupRequest after Service Request)
@@ -375,29 +422,121 @@ class IntegratedUE:
                         self.amf_ue_ngap_id = new_amf_id
                     self.registered = True
                     self.context_released = False
-                    
-                    # Send Initial Context Setup Response
-                    message = InitialContextSetupResponseMessage(
-                        self.amf_ue_ngap_id, ran_ue_ngap_id=self.ran_ue_ngap_id
-                    )
-                    messages.append(message)
-                    self.dnn_internet_connected = True
-                    self.pdu_establish_event.set()
-                    logger.info(f"✓ UE {self.supi} service request accepted")
+
+                    # free5gc may piggyback the PDU Session Resource Setup List
+                    # on this ICS (the SMF session from the pre-release PDU
+                    # request is waiting for the N2 to come back); parse it so
+                    # the session data and the AN-side DL tunnel are captured,
+                    # exactly like the PDU-Accept-ICS branch below.
+                    pdusess = None
+                    try:
+                        from coresimrunner.integration.integrated_messages import (
+                            PDUSessionResourceSetupRequestMessage,
+                        )
+                        pdusess = PDUSessionResourceSetupRequestMessage(pdu_dict)
+                    except Exception:
+                        pdusess = None
+
+                    if pdusess is not None and pdusess[1] is not None:
+                        ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str = pdusess
+                        messages.append(InitialContextSetupResponseMessage(
+                            self.amf_ue_ngap_id, ran_ue_ngap_id=self.ran_ue_ngap_id,
+                            pdu_sessions=[{
+                                'pdu_sess_id': PDUSessID,
+                                'gnb_ip': self.gnb_address,
+                                'gnb_teid': 2,
+                                'qfi': qosFlowIdentifier,
+                            }],
+                        ))
+                        self.dnn_internet_connected = True
+                        extra = self._configure_dnn_session(
+                            ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN,
+                            PDUSessID, upf_ip_str
+                        )
+                        if extra:
+                            messages.extend(extra)
+                        logger.info(f"✓ UE {self.supi} service request accepted "
+                                    f"(PDU session via ICS: IPv4={ipv4_str})")
+                    else:
+                        # Send Initial Context Setup Response
+                        message = InitialContextSetupResponseMessage(
+                            self.amf_ue_ngap_id, ran_ue_ngap_id=self.ran_ue_ngap_id
+                        )
+                        messages.append(message)
+                        self.dnn_internet_connected = True
+                        # N2 association re-established; flush the deferred DNN2 PDU request
+                        if self.pending_dnn2_request:
+                            self.pending_dnn2_request = False
+                            logger.info(f"UE {self.supi} sending deferred DNN2 (ims) PDU request after Service Accept")
+                            messages.append(self.send_pdusession_establishment_request(self.dnn2, pdu_sess_id=2))
+                        logger.info(f"✓ UE {self.supi} service request accepted")
                     
                 else:
-                    logger.warn(f"Unknown or Unsupported message type: {message_type}")
-                    
+                    # free5gc delivers the PDU Session Establishment Accept inside
+                    # a second InitialContextSetupRequest (instead of a dedicated
+                    # PDU Session Resource Setup Request); the NGAP IEs carry the
+                    # same pduSessionResourceSetupListSUReq structure, so parse it
+                    # with the same helper and answer with an ICS Response.
+                    from coresimrunner.integration.integrated_messages import (
+                        PDUSessionResourceSetupRequestMessage,
+                        InitialContextSetupResponseMessage,
+                    )
+                    try:
+                        ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str = (
+                            PDUSessionResourceSetupRequestMessage(pdu_dict)
+                        )
+                    except Exception as exc:
+                        import traceback
+                        logger.warning(
+                            f"Failed to parse PDU session IEs inside ICS "
+                            f"(message_type={message_type}): {exc}\n"
+                            f"{traceback.format_exc()}")
+                        return self, messages
+                    if gTP_TEID is None:
+                        # ICS without PDU resource IEs (parser returned all-None);
+                        # check whether the NAS-PDU (PDU Accept) is present instead
+                        _nas = [ie['value'][1] for ie in pdu_dict['value'][1]['protocolIEs']
+                                if ie['value'][0] == 'NAS-PDU']
+                        logger.warning(
+                            f"ICS without PDUSessionResourceSetupListSUReq IE "
+                            f"(NAS-PDU present={bool(_nas)}), skipping")
+                        return self, messages
+
+                    self.ue_state = self.ue_state | 0x8
+                    # NOTE: do NOT clear context_released here — free5gc releases
+                    # the N2 right after answering each ICS, so any further UL NAS
+                    # still needs a Service Request (InitialUEMessage) first.
+                    self.registered = True
+                    self.pending_dnn2_request = False
+                    # Include the gNB DL tunnel info (PDUSessionResourceSetupListCxtRsp)
+                    # so free5gc's SMF learns the AN side and installs the FAR for
+                    # downlink NG-U forwarding.
+                    messages.append(InitialContextSetupResponseMessage(
+                        self.amf_ue_ngap_id, ran_ue_ngap_id=self.ran_ue_ngap_id,
+                        pdu_sessions=[{
+                            'pdu_sess_id': PDUSessID,
+                            'gnb_ip': self.gnb_address,
+                            'gnb_teid': 2,
+                            'qfi': qosFlowIdentifier,
+                        }],
+                    ))
+                    extra_messages = self._configure_dnn_session(
+                        ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str
+                    )
+                    if extra_messages:
+                        messages.extend(extra_messages)
+                    logger.info(f"✓ UE {self.supi} PDU session established via InitialContextSetup: IPv4={ipv4_str}")
+
             elif procedureCode == ProcedureCode.ID_PDU_SESSION_RESOURCE_SETUP:
                 if message_type == MessageType.DL_NAS_TRANSPORT:
                     # Handle PDU Session Resource Setup Request
                     from coresimrunner.integration.integrated_messages import PDUSessionResourceSetupRequestMessage, PDUSessResourceSetupResponseMessage
-                    ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID = PDUSessionResourceSetupRequestMessage(pdu_dict)
+                    ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str = PDUSessionResourceSetupRequestMessage(pdu_dict)
                     self.ue_state = self.ue_state | 0x8
                     
                     # Configure DNN session
                     extra_messages = self._configure_dnn_session(
-                        ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID
+                        ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str
                     )
                     
                     # Send PDU Session Resource Setup Response
@@ -419,7 +558,7 @@ class IntegratedUE:
                     logger.debug(f"Service Accept received under PDU Session Resource Setup (unexpected)")
                     
                 else:
-                    logger.warn(f"Unknown or Unsupported message type: {message_type}")
+                    logger.warning(f"Unknown or Unsupported message type: {message_type}")
                     
             elif procedureCode == ProcedureCode.ID_PDU_SESSION_RESOURCE_RELEASE:
                 # Handle PDUSessionResourceReleaseCommand (proc 28)
@@ -435,11 +574,18 @@ class IntegratedUE:
                     # Mark session as released
                     if pdu_sess_id == self.dnn_internet_pdu_sess_id:
                         self.dnn_internet_connected = False
-                        self.pdu_release_event.set()
                     elif pdu_sess_id == self.dnn2_ims_pdu_sess_id:
                         self.dnn2_ims_connected = False
-                        self.pdu_release_event.set()
                     self.ue_state = self.ue_state & ~0x8  # Clear PDU established bit
+                    # The command may arrive on a re-created RanUe after a
+                    # context release (free5gc assigns a new AU id); refresh
+                    # it so the responses go out with the correct NGAP IDs.
+                    for ie in pdu_dict['value'][1]['protocolIEs']:
+                        if ie['value'][0] == 'AMF-UE-NGAP-ID':
+                            _val = ie['value'][1]
+                            _new_amf_id = _val.get_val() if hasattr(_val, 'get_val') else int(_val)
+                            if _new_amf_id is not None:
+                                self.amf_ue_ngap_id = _new_amf_id
 
                     # Send PDUSessionResourceReleaseResponse (proc 28)
                     msg = PDUSessionResourceReleaseResponseMessage(
@@ -453,10 +599,22 @@ class IntegratedUE:
                         self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc,
                         self.plmn_bcd, self.tac, self.ciphAlgo, self.ntegAlgo,
                         self.gnb_nr_cell_id, self.ran_ue_ngap_id,
-                        pdu_sess_id=pdu_sess_id
+                        pdu_sess_id=pdu_sess_id,
+                        seqn=self.ul_nas_seqn
                     )
+                    self.ul_nas_seqn += 1
                     messages.append(msg)
                     logger.info(f"\u2713 UE {self.supi} PDU session {pdu_sess_id} released")
+                    # free5gc answered the re-sent establishment request with
+                    # "Duplicated PDU session ID" and released the pending SM
+                    # context; after Release Response/Complete that context is
+                    # gone, so a fresh request now follows the clean connected
+                    # path (ICS carrying the PDU setup list).
+                    if pdu_sess_id == (self.dnn_internet_pdu_sess_id or 1):
+                        self.dnn_gtp_teid = None
+                        logger.info(f"UE {self.supi} re-establishing internet session after release command")
+                        messages.append(self.send_pdusession_establishment_request(
+                            self.dnn, pdu_sess_id=pdu_sess_id))
                 else:
                     logger.warning(f"UE {self.supi} could not extract PDU Session ID from Release Command")
 
@@ -486,16 +644,13 @@ class IntegratedUE:
                 self.dnn_internet_connected = False
                 self.dnn2_ims_connected = False
                 self.ue_state = 0x0
-                self.deregister_event.set()
-                self.context_release_event.set()
-                self.pdu_release_event.set()
-                logger.info(f"✓ UE {self.supi} context released")
+                logger.info(f"\u2713 UE {self.supi} context released")
                 
         return self, messages
 
     def _extract_message_type(self, pdu_dict):
         """Extract the NAS message type from the NGAP PDU."""
-        nas_pdu = ""
+        nas_pdu = b""  # bytes; some initiating messages (e.g. Paging) carry no NAS-PDU IE
         protocolIEs = pdu_dict['value'][1]['protocolIEs']
         logger.debug(f"Protocol IEs: {protocolIEs}")
         for ie in protocolIEs:
@@ -516,6 +671,10 @@ class IntegratedUE:
                     # If we reach here, there's no NAS-PDU IE - just return None
                     break
                 
+        if not nas_pdu:
+            logger.debug(f"NGAP message without NAS-PDU (procedureCode={pdu_dict.get('procedureCode')})")
+            return None
+        
         nas_pdu_hex = nas_pdu.hex()
         
         # Skip extended protocol discriminator and security header if present
@@ -530,7 +689,7 @@ class IntegratedUE:
                     return None
         return None
 
-    def _configure_dnn_session(self, ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID):
+    def _configure_dnn_session(self, ipv4_str, gTP_TEID, qosFlowIdentifier, SNSSAI, DNN, PDUSessID, upf_ip_str=None):
         """Configure DNN session based on the returned DNN value and store session information.
         
         Returns a list of extra messages to send (e.g., DNN2 PDU session trigger after DNN1).
@@ -542,6 +701,7 @@ class IntegratedUE:
             
         # Convert TEID to hexadecimal string format as requested
         teid_hex = gTP_TEID.hex()
+        logger.info(f"TEID conversion: raw={repr(gTP_TEID)}, type={type(gTP_TEID).__name__}, hex={teid_hex}, int=0x{int(teid_hex, 16):08x}")
         
         # Create session information entry
         session_entry = {
@@ -552,7 +712,8 @@ class IntegratedUE:
             'teid': teid_hex,
             'qos_flow_id': qosFlowIdentifier,
             'pdu_session_id': PDUSessID,
-            'snssai': SNSSAI
+            'snssai': SNSSAI,
+            'upf_ip': upf_ip_str,
         }
         
         # Store session info by DNN
@@ -562,8 +723,8 @@ class IntegratedUE:
             self.dnn_ipv4 = ipv4_str
             self.dnn_ipv6 = None
             self.dnn_gtp_teid = teid_hex
+            self.upf_ip = upf_ip_str
             self.dnn_internet_connected = True
-            self.pdu_establish_event.set()
             self.dnn_internet_qos = qosFlowIdentifier
             self.dnn_internet_pdu_sess_id = PDUSessID
             self.t_dnn1_done = time.time()
@@ -572,12 +733,21 @@ class IntegratedUE:
             # Trigger DNN2 (ims) PDU session if enabled
             if self.enable_ims:
                 logger.info(f"UE {self.supi} triggering DNN2 (ims) PDU session establishment")
-                dnn2_msg = self.send_pdusession_establishment_request(self.dnn2, pdu_sess_id=2)
-                extra_messages.append(dnn2_msg)
+                if self.context_released:
+                    # free5gc released the N2 after registration; UL NAS over the
+                    # old association is dropped ("no RanUe Context"), so re-establish
+                    # the context with a Service Request (InitialUEMessage) first.
+                    self.pending_dnn2_request = True
+                    logger.info(f"UE {self.supi} context released: sending Service Request before deferred DNN2 PDU request")
+                    extra_messages.append(self.send_service_request())
+                else:
+                    dnn2_msg = self.send_pdusession_establishment_request(self.dnn2, pdu_sess_id=2)
+                    extra_messages.append(dnn2_msg)
                 
         elif DNN == self.dnn2.decode('utf-8'):  # "ims"
             self.dnn2_ipv4 = ipv4_str
             self.dnn2_ipv6 = None
+            self.dnn2_upf_ip = upf_ip_str
             self.dnn2_gtp_teid = teid_hex
             self.dnn2_ims_connected = True
             self.dnn2_ims_qos = qosFlowIdentifier
@@ -585,7 +755,7 @@ class IntegratedUE:
             self.t_dnn2_done = time.time()
             logger.debug(f"Configured IMS DNN session - IMSI: {self.supi}, DNN: {DNN}, IPv4: {ipv4_str}, TEID: {teid_hex}")
         else:
-            logger.warn(f"Unknown DNN received: {DNN}")
+            logger.warning(f"Unknown DNN received: {DNN}")
             
         # Log comprehensive session information after each session establishment
         self._log_session_info()
@@ -600,7 +770,7 @@ class IntegratedUE:
         if self.dnn_internet_connected:
             dnn1_ipv4 = self.dnn_ipv4 or "N/A"
             dnn1_teid = self.dnn_gtp_teid or "N/A"
-            log_msg += f"DNN1 (internet): IPv4={dnn1_ipv4}, TEID={dnn1_teid};"
+            log_msg += f"DNN1 (internet): IPv4={dnn1_ipv4}, TEID={dnn1_teid}, UPF={self.upf_ip or 'N/A'};"
         else:
             log_msg += "DNN1 (internet): Not established;"
             
@@ -608,7 +778,7 @@ class IntegratedUE:
         if self.dnn2_ims_connected:
             dnn2_ipv4 = self.dnn2_ipv4 or "N/A"
             dnn2_teid = self.dnn2_gtp_teid or "N/A"
-            log_msg += f"DNN2 (ims): IPv4={dnn2_ipv4}, TEID={dnn2_teid};"
+            log_msg += f"DNN2 (ims): IPv4={dnn2_ipv4}, TEID={dnn2_teid}, UPF={self.dnn2_upf_ip or 'N/A'};"
         elif self.enable_ims:
             log_msg += "DNN2 (ims): Pending;"
         else:
@@ -674,11 +844,16 @@ class IntegratedUE:
     def send_service_request(self):
         """Send Service Request via InitialUEMessage (after context release)."""
         from coresimrunner.integration.integrated_messages import ServiceRequestMessage
+        # TS 24.501 4.4.4.3: the MACI of a SERVICE REQUEST is verified by the AMF
+        # with the NAS COUNT based on the estimated overflow and the sequence
+        # number carried in the message, so keep using the UL counter value.
+        seqn = self.ul_nas_seqn
         message = ServiceRequestMessage(
             self.plmn_bcd, self.tac, self.ue_5g_guti, self.k_nas_enc, 
             self.k_nas_int, self.ciphAlgo, self.ntegAlgo, 
-            self.gnb_nr_cell_id, self.ran_ue_ngap_id
+            self.gnb_nr_cell_id, self.ran_ue_ngap_id, seqn=seqn
         )
+        self.ul_nas_seqn += 1
         return message
 
     def release_ue_context(self):
@@ -698,8 +873,10 @@ class IntegratedUE:
             ran_ue_ngap_id=self.ran_ue_ngap_id, tac=self.tac, 
             ciphAlgo=self.ciphAlgo, ntegAlgo=self.ntegAlgo, 
             gnb_id=self.gnb_nr_cell_id,
-            pdu_sess_id=pdu_sess_id
+            pdu_sess_id=pdu_sess_id,
+            seqn=self.ul_nas_seqn
         )
+        self.ul_nas_seqn += 1
         return message
 
     def send_deregistration_request(self):
@@ -709,8 +886,10 @@ class IntegratedUE:
             self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc,
             self.plmn_bcd, self.tac, self.ciphAlgo, self.ntegAlgo,
             self.gnb_nr_cell_id, self.ran_ue_ngap_id,
-            guti=self.ue_5g_guti
+            guti=self.ue_5g_guti,
+            seqn=self.ul_nas_seqn
         )
+        self.ul_nas_seqn += 1
         return message
 
     def send_pdu_session_release_request(self, pdu_sess_id=1):
@@ -720,9 +899,120 @@ class IntegratedUE:
             self.amf_ue_ngap_id, self.k_nas_int, self.k_nas_enc,
             self.plmn_bcd, self.tac, self.ciphAlgo, self.ntegAlgo,
             self.gnb_nr_cell_id, self.ran_ue_ngap_id,
-            pdu_sess_id=pdu_sess_id
+            pdu_sess_id=pdu_sess_id,
+            seqn=self.ul_nas_seqn
         )
+        self.ul_nas_seqn += 1
         return message
     
+    def save_round1_session(self):
+        """Save round 1 session info (IP, TEID, UPF IP) for GTP-U encapsulation in round 2."""
+        self.round1_ipv4 = self.dnn_ipv4
+        self.round1_teid = self.dnn_gtp_teid
+        self.round1_upf_ip = self.upf_ip
+        logger.info(f"UE {self.supi} saved round1 session: IPv4={self.round1_ipv4}, TEID={self.round1_teid}, UPF_IP={self.round1_upf_ip}")
+
+    def reset_for_reregistration(self):
+        """Reset UE state for re-registration while preserving round 1 session info."""
+        self.ue_state = 0x0
+        self.kseaf = None
+        self.res = None
+        self.amf_ue_ngap_id = None
+        self.k_nas_int = None
+        self.k_nas_enc = None
+        self.gtp_teid = None
+        self.dnn_gtp_teid = None
+        self.dnn_ipv4 = None
+        self.dnn_ipv6 = None
+        self.upf_ip = None
+        self.dnn_internet_qos = None
+        self.dnn_internet_pdu_sess_id = None
+        self.dnn2_ipv4 = None
+        self.dnn2_ipv6 = None
+        self.dnn2_upf_ip = None
+        self.dnn2_ims_qos = None
+        self.dnn2_ims_pdu_sess_id = None
+        self.ue_5g_guti = None
+        self.registered = False
+        self.dnn_internet_connected = False
+        self.dnn2_ims_connected = False
+        self.context_released = False
+        self.service_accepted = False
+        self.paging_received = False
+        self.ue_release_enabled = True
+        self.session_info = {}
+        self.t_start = None
+        self.t_rrc = None
+        self.t_auth_sec = None
+        self.t_registered = None
+        self.t_dnn1_done = None
+        self.t_dnn2_done = None
+        logger.info(f"UE {self.supi} reset for re-registration (round1 info preserved)")
+
+    def build_gtpu_packet(self, payload, teid, msg_type=0xFF):
+        """Build a GTP-U packet with the given payload.
+        
+        Args:
+            payload: The inner payload bytes (e.g., NAS message)
+            teid: Tunnel Endpoint Identifier (hex string or int)
+            msg_type: GTP-U message type (0xFF = G-PDU)
+        
+        Returns:
+            bytes: Complete GTP-U packet
+        """
+        import struct
+        # Convert TEID to int if hex string
+        if isinstance(teid, str):
+            teid_int = int(teid, 16)
+        else:
+            teid_int = teid
+        
+        # GTP-U header (8 bytes):
+        # Version(3b)=1, PT(1b)=1, Reserved(1b)=0, E(1b)=0, S(1b)=0, PN(1b)=0
+        # => first byte = 0x30
+        flags = 0x30
+        length = len(payload)
+        header = struct.pack('!BBHI', flags, msg_type, length, teid_int)
+        return header + payload
+
+    def send_gtpu_encapsulated_registration(self, target_ip, target_port=2152):
+        """Send registration request encapsulated in GTP-U using round 1 IP/TEID.
+        
+        This sends the NAS Registration Request wrapped in a GTP-U header via UDP
+        to simulate user-plane tunneling with the previously assigned credentials.
+        
+        Args:
+            target_ip: UPF/target IP address for GTP-U tunnel
+            target_port: UDP port (default 2152 for GTP-U)
+        
+        Returns:
+            Tuple of (ngap_message, gtpu_packet_bytes, target_ip, target_port)
+        """
+        import socket as sock
+        
+        # Build NAS Registration Request
+        from coresimrunner.integration.integrated_messages import fgmm_registration_request_message, plmn_bcd_decode, msin_of
+        plmn = plmn_bcd_decode(self.plmn_bcd)
+        msin = msin_of(self.supi, plmn)
+        nas_pdu = fgmm_registration_request_message(
+            msin=msin, plmn=plmn, nssai=[self.slices]
+        )
+        
+        # Build GTP-U packet with NAS as payload
+        teid = self.round1_teid
+        gtpu_packet = self.build_gtpu_packet(nas_pdu, teid)
+        
+        # Send GTP-U packet via UDP
+        try:
+            udp_sock = sock.socket(sock.AF_INET, sock.SOCK_DGRAM)
+            udp_sock.sendto(gtpu_packet, (target_ip, target_port))
+            udp_sock.close()
+            logger.info(f"UE {self.supi} sent GTP-U encapsulated registration to {target_ip}:{target_port} "
+                       f"(TEID=0x{teid if isinstance(teid, int) else teid}, payload={len(nas_pdu)}B, total={len(gtpu_packet)}B)")
+        except Exception as e:
+            logger.error(f"UE {self.supi} failed to send GTP-U packet: {e}")
+        
+        return gtpu_packet
+    
     def __repr__(self):
-        return f"IntegratedUE(imsi={self.imsi_suffix10}, ran_ue_ngap_id={self.ran_ue_ngap_id}, amf_ue_ngap_id={self.amf_ue_ngap_id})"
+        return f"IntegratedUE(imsi={self.supi}, ran_ue_ngap_id={self.ran_ue_ngap_id}, amf_ue_ngap_id={self.amf_ue_ngap_id})"

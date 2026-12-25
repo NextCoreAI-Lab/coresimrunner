@@ -12,22 +12,12 @@ All implementations are written from scratch using pycrate and CryptoMobile.
 """
 
 import sys
-import os
 import socket
 import struct
 import time
 from binascii import hexlify, unhexlify
 
-# Add pycrate and CryptoMobile to path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 try:
     from pycrate_asn1dir import S1AP
     from pycrate_asn1rt.utils import *
@@ -477,7 +467,7 @@ def nas_security_mode_complete(imeisv=None):
     return nas_encode(emm_list)
 
 
-def nas_attach_complete(eps_bearer_identity):
+def nas_attach_complete(eps_bearer_identity, pti=0):
     """
     Create NAS Attach Complete with embedded Activate Default Bearer Accept.
     
@@ -490,24 +480,27 @@ def nas_attach_complete(eps_bearer_identity):
     emm_list = []
     emm_list.append((7, 0))
     emm_list.append((0, 'V', bytes([67])))  # message type: attach complete
-    emm_list.append((0, 'LV-E', nas_activate_default_eps_bearer_context_accept(eps_bearer_identity, None)))
+    emm_list.append((0, 'LV-E', nas_activate_default_eps_bearer_context_accept(
+        eps_bearer_identity, None, pti=pti
+    )))
     return nas_encode(emm_list)
 
 
-def nas_activate_default_eps_bearer_context_accept(eps_bearer_identity, pco=None):
+def nas_activate_default_eps_bearer_context_accept(eps_bearer_identity, pco=None, pti=0):
     """
     Create Activate Default EPS Bearer Context Accept (ESM message).
     
     Args:
         eps_bearer_identity: EPS bearer identity
         pco: Protocol Configuration Options or None
+        pti: Procedure transaction identity from the request (0 for attach)
         
     Returns:
         Encoded ESM message bytes
     """
     esm_list = []
     esm_list.append((2, eps_bearer_identity))
-    esm_list.append((0, 'V', bytes([0])))  # PTI = 0
+    esm_list.append((0, 'V', bytes([pti])))
     esm_list.append((0, 'V', bytes([194])))  # message type
     if pco is not None:
         esm_list.append((0x27, 'TLV', pco))

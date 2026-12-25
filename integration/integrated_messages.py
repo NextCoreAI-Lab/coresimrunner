@@ -6,19 +6,7 @@ This module integrates the message handling logic from 5gregpdu/message/message.
 and related modules into CoreSimRunner for multi-UE testing.
 """
 
-import sys
-import os
-
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 import time
 import struct
 import ipaddress
@@ -38,6 +26,7 @@ class ProcedureCode(Enum):
     ID_LOCATION_REPORTING_CONTROL = 16
     ID_NGSetup = 21
     ID_PAGING = 24
+    ID_PAGING_33 = 33  # alternative Paging procedure code seen from some AMF builds
     ID_PDU_SESSION_RESOURCE_MODIFY = 27
     ID_PDU_SESSION_RESOURCE_RELEASE = 28
     ID_PDU_SESSION_RESOURCE_SETUP = 29
@@ -56,6 +45,7 @@ class MessageType(Enum):
     SECURITY_MODE_COMMAND = 0x5d
     REGISTRATION_ACCEPT = 0x42
     REGISTRATION_COMPLETE = 0x43
+    REGISTRATION_REJECT = 0x44
     CONFIGURATION_UPDATE_COMMNAD = 0x54
     DEREGISTRATION_REQUEST = 0x45
     DEREGISTRATION_ACCEPT = 0x46
@@ -180,10 +170,87 @@ def plmn_bcd_decode(bcd_bytes):
 
 
 # ============================================================================
+# IMSI helpers (TS 23.003)
+# ============================================================================
+# An IMSI is at most 15 digits: MCC (3) + MNC (2 or 3) + MSIN (the remainder).
+# The MSIN width therefore depends on the MNC length and must never be
+# hardcoded - a 3-digit MNC combined with a 10-digit MSIN yields a 16-digit
+# IMSI, which the core network rejects. Everything below derives the width
+# from the PLMN instead, and IMSIs are passed around in their full 15-digit
+# form rather than as a bare MSIN suffix.
+
+IMSI_LEN = 15
+
+
+def msin_width(plmn) -> int:
+    """Number of MSIN digits a PLMN (MCC+MNC) leaves room for: 15 - len(PLMN)."""
+    return IMSI_LEN - len(str(plmn))
+
+
+def build_imsi(plmn, msin) -> str:
+    """Assemble a full IMSI from a PLMN and an MSIN, left-padding the MSIN.
+
+    Raises ValueError when the MSIN does not fit the PLMN rather than silently
+    truncating it into an IMSI that matches no provisioned subscription.
+    """
+    plmn = str(plmn)
+    msin = str(msin)
+    width = msin_width(plmn)
+    if width < 1:
+        raise ValueError(
+            f"PLMN {plmn!r} leaves no room for an MSIN "
+            f"(an IMSI is at most {IMSI_LEN} digits)"
+        )
+    if not msin.isdigit():
+        raise ValueError(f"MSIN must be digits only, got {msin!r}")
+    if len(msin) > width:
+        raise ValueError(
+            f"MSIN {msin!r} is {len(msin)} digits but PLMN {plmn!r} "
+            f"allows at most {width}"
+        )
+    return plmn + msin.zfill(width)
+
+
+def imsi_from_index(plmn, index) -> str:
+    """Full IMSI for a sequential subscription index (1 -> PLMN + 0...01)."""
+    return build_imsi(plmn, str(int(index)))
+
+
+def default_imsi(plmn) -> str:
+    """The first IMSI of a PLMN's range, used when none is configured."""
+    return imsi_from_index(plmn, 1)
+
+
+def msin_of(imsi, plmn) -> str:
+    """The MSIN part of a full IMSI: the IMSI with its PLMN prefix removed."""
+    return str(imsi)[len(str(plmn)):]
+
+
+def validate_imsi(imsi, plmn=None) -> str:
+    """Check that `imsi` is a full IMSI and return it.
+
+    Exactly IMSI_LEN digits; when a PLMN is given the IMSI must also start with
+    it, so a mismatch between --plmn and --imsi fails here instead of surfacing
+    later as an authentication rejection from the core.
+    """
+    imsi = str(imsi).strip()
+    if not imsi.isdigit():
+        raise ValueError(f"IMSI must be digits only, got {imsi!r}")
+    if len(imsi) != IMSI_LEN:
+        raise ValueError(
+            f"IMSI must be the full {IMSI_LEN} digits (MCC + MNC + MSIN), "
+            f"got {imsi!r} ({len(imsi)} digits)"
+        )
+    if plmn is not None and not imsi.startswith(str(plmn)):
+        raise ValueError(f"IMSI {imsi!r} does not start with PLMN {plmn!r}")
+    return imsi
+
+
+# ============================================================================
 # Helper Functions (from 5gregpdu/message/message.py)
 # ============================================================================
 
-def fgmm_security_protected_nas_message(CiphAlgo, IntegAlgo, k_nas_enc, k_nas_int, secModeMsg, is_pdu=False, is_service_request=False, is_smc=False):
+def fgmm_security_protected_nas_message(CiphAlgo, IntegAlgo, k_nas_enc, k_nas_int, secModeMsg, is_pdu=False, is_service_request=False, is_smc=False, seqn=0):
     """
     Create security protected NAS message with proper header and encryption/integrity protection.
     
@@ -191,6 +258,11 @@ def fgmm_security_protected_nas_message(CiphAlgo, IntegAlgo, k_nas_enc, k_nas_in
       1 - Service Request
       2 - Integrity protected (all messages except SMC and Service Request)
       4 - Security Mode Complete (new 5G NAS security context)
+    
+    seqn: UL NAS COUNT sequence number for this message. The AMF enforces
+    replay protection, so every uplink message must carry a monotonically
+    increasing Seqn (SMC Complete uses 0 with the new security context,
+    subsequent messages 1, 2, ...).
     """
     try:
         from pycrate_mobile.TS24501_FGMM import FGMMSecProtNASMessage
@@ -211,6 +283,9 @@ def fgmm_security_protected_nas_message(CiphAlgo, IntegAlgo, k_nas_enc, k_nas_in
     
     SecMsg = FGMMSecProtNASMessage(val=IEs)
     SecMsg['NASMessage'].set_val(secModeMsg)
+    # Seqn participates in both the MAC input and the cipher input, so it
+    # must be set before encrypt()/mac_compute() (pycrate reads self[2]).
+    SecMsg[2].set_val(seqn)
     
     # Apply encryption if ciphering algorithm is enabled
     if CiphAlgo != 0:
@@ -223,23 +298,68 @@ def fgmm_security_protected_nas_message(CiphAlgo, IntegAlgo, k_nas_enc, k_nas_in
 
 def fgmm_registration_request_message(msin="0112345038", plmn="46099", nssai=[{'SST': 1}]):
     """
-    Create registration request message with proper NSSAI handling.
+    Create a minimal 5GS Registration Request NAS PDU (cleartext, initial registration).
+
+    Includes only mandatory IEs + UE Security Capability.
+    pycrate transparent IEs (5GMM Capability, NSSAI, 5GS Update Type, etc.) are
+    automatically excluded because they are not present in the RegIEs dict.
+    Used for the INITIAL Registration Request sent in the Initial UE Message.
     """
     try:
         from pycrate_mobile.TS24501_FGMM import FGMMRegistrationRequest
     except ImportError:
         from pycrate_mobile.TS24501_IE import FGMMRegistrationRequest
-    
+
     RegIEs = {}
     RegIEs['5GMMHeader'] = {'EPD': 126, 'spare': 0, 'SecHdr': 0, 'Type': 65}
     RegIEs['NAS_KSI'] = {'TSC': 0, 'Value': 7}
-    RegIEs['5GSRegType'] = {'FOR': 1, 'Value': 1}
+    RegIEs['5GSRegType'] = {'FOR': 0, 'Value': 1}
+    RegIEs['5GSID'] = {
+        'spare': 0, 'Fmt': 0, 'spare': 0, 'Type': 1,
+        'Value': {
+            'PLMN': plmn,
+            'RoutingInd': b'\x00\x00',
+            'spare': 0, 'ProtSchemeID': 0, 'HNPKID': 0,
+            'Output': bcd(msin)
+        }
+    }
+    RegIEs['UESecCap'] = {
+        '5G-EA0': 1, '5G-EA1_128': 1, '5G-EA2_128': 1, '5G-EA3_128': 1,
+        '5G-EA4': 0, '5G-EA5': 0, '5G-EA6': 0, '5G-EA7': 0,
+        '5G-IA0': 1, '5G-IA1_128': 1, '5G-IA2_128': 1, '5G-IA3_128': 1,
+        '5G-IA4': 0, '5G-IA5': 0, '5G-IA6': 0, '5G-IA7': 0,
+        'EEA0': 1, 'EEA1_128': 1, 'EEA2_128': 1, 'EEA3_128': 1,
+        'EEA4': 0, 'EEA5': 0, 'EEA6': 0, 'EEA7': 0,
+        'EIA0': 1, 'EIA1_128': 1, 'EIA2_128': 1, 'EIA3_128': 1,
+        'EIA4': 0, 'EIA5': 0, 'EIA6': 0, 'EIA7': 0,
+    }
+
+    RegMsg = FGMMRegistrationRequest(val=RegIEs)
+    return RegMsg.to_bytes()
+
+
+def fgmm_registration_request_full_message(msin="0112345038", plmn="46099", nssai=[{'SST': 1}]):
+    """
+    Create a full 5GS Registration Request NAS PDU with all IEs (pycrate-based).
+
+    Used for the Registration Request embedded in the Security Mode Complete NAS Container,
+    sent AFTER security context is established. Includes NSSAI, 5GMM Capability, etc.
+    """
+    try:
+        from pycrate_mobile.TS24501_FGMM import FGMMRegistrationRequest
+    except ImportError:
+        from pycrate_mobile.TS24501_IE import FGMMRegistrationRequest
+
+    RegIEs = {}
+    RegIEs['5GMMHeader'] = {'EPD': 126, 'spare': 0, 'SecHdr': 0, 'Type': 65}
+    RegIEs['NAS_KSI'] = {'TSC': 0, 'Value': 7}
+    RegIEs['5GSRegType'] = {'FOR': 0, 'Value': 1}
     RegIEs['5GSID'] = {'spare': 0, 'Fmt': 0, 'spare': 0, 'Type': 1, 'Value': {'PLMN': plmn, 'RoutingInd': b'\x00\x00', 'spare': 0, 'ProtSchemeID': 0, 'HNPKID': 0, 'Output': bcd(msin)}}
     RegIEs['UESecCap'] = {'5G-EA0': 1, '5G-EA1_128': 1, '5G-EA2_128': 1, '5G-EA3_128': 1, '5G-EA4': 0, '5G-EA5': 0, '5G-EA6': 0, '5G-EA7': 0, '5G-IA0': 1, '5G-IA1_128': 1, '5G-IA2_128': 1, '5G-IA3_128': 1, '5G-IA4': 0, '5G-IA5': 0, '5G-IA6': 0, '5G-IA7': 0, 'EEA0': 1, 'EEA1_128': 1, 'EEA2_128': 1, 'EEA3_128': 1, 'EEA4': 0, 'EEA5': 0, 'EEA6': 0, 'EEA7': 0, 'EIA0': 1, 'EIA1_128': 1, 'EIA2_128': 1, 'EIA3_128': 1, 'EIA4': 0, 'EIA5': 0, 'EIA6': 0, 'EIA7': 0}
     RegIEs['5GSUpdateType'] = {'EPS-PNB-CIoT': 0, '5GS-PNB-CIoT': 0, 'NG-RAN-RCU': 0, 'SMSRequested': 0}
     RegIEs['5GMMCap'] = {'SGC': 0, '5G-HC-CP-CIoT': 0, 'N3Data': 0, '5G-CP-CIoT': 0, 'RestrictEC': 0, 'LPP': 0, 'HOAttach': 0, 'S1Mode': 0}
     RegIEs['NSSAI'] = [{'SNSSAI': s} for s in nssai]
-    
+
     RegMsg = FGMMRegistrationRequest(val=RegIEs)
     RegMsg['5GMMCap']['5GMMCap'].disable_from(8)
     return RegMsg.to_bytes()
@@ -357,7 +477,7 @@ def InitialUEMessage(plmn_bcd: bytes, tac: str, nr_cell_id=1, ran_ue_ngap_id=1,
     plmn = plmn_bcd_decode(plmn_bcd)
     
     # Build NAS Registration Request using pycrate (produces correct encoding)
-    msin = supi[-10:] if supi else '0000000001'
+    msin = msin_of(supi, plmn) if supi else str(default_imsi(plmn))[len(plmn):]
     nssai = slices if slices else [{'SST': 1}]
     nas_pdu = fgmm_registration_request_message(
         msin=msin,
@@ -436,10 +556,11 @@ def SecurityModeCompleteMessage(amf_ue_ngap_id, kseaf, plmn_bcd: bytes, slices, 
     k_nas_int = conv_501_A8(k_amf, alg_type=2, alg_id=ntegAlgo)
     k_nas_int = k_nas_int[16:]
     
-    # Use the helper functions for cleaner implementation
-    regReqMsg = fgmm_registration_request_message(
-        msin=SUPI.decode()[-10:], 
-        plmn=plmn_bcd_decode(plmn_bcd), 
+    # Use the full Registration Request for SMC NAS Container (includes NSSAI, 5GMMCap, etc.)
+    smc_plmn = plmn_bcd_decode(plmn_bcd)
+    regReqMsg = fgmm_registration_request_full_message(
+        msin=msin_of(SUPI.decode(), smc_plmn),
+        plmn=smc_plmn, 
         nssai=[slices]
     )
     secModeMsg = fgmm_security_mode_command_message(regReqMsg, imeisv)
@@ -492,17 +613,40 @@ def InitialContextSetupAmfId(pdu_dict):
             return val.get_val() if hasattr(val, 'get_val') else int(val)
     return None
 
-def InitialContextSetupResponseMessage(amf_ue_ngap_id, ran_ue_ngap_id=1):
+def InitialContextSetupResponseMessage(amf_ue_ngap_id, ran_ue_ngap_id=1, pdu_sessions=None):
+    """Build an NGAP InitialContextSetupResponse.
+
+    pdu_sessions: optional list of dicts with keys pdu_sess_id / gnb_ip /
+    gnb_teid / qfi. When provided, a PDUSessionResourceSetupListCxtRes IE
+    (id=73) is included so the AMF/SMF learn the gNB downlink NG-U tunnel
+    (required by free5gc, which delivers the PDU Accept inside an ICS instead
+    of a PDU Session Resource Setup procedure).
+    """
     IEs = []
     IEs.append({'id': 10, 'criticality': 'reject', 'value': ('AMF-UE-NGAP-ID', amf_ue_ngap_id)})
     IEs.append({'id': 85, 'criticality': 'reject', 'value': ('RAN-UE-NGAP-ID', ran_ue_ngap_id)})
+    if pdu_sessions:
+        items = []
+        for sess in pdu_sessions:
+            ip_obj = ipaddress.ip_address(sess['gnb_ip'])
+            transfer = bytes.fromhex(
+                f'0003e0{ip_obj.packed.hex()}'
+                f'{int_to_hex8(sess["gnb_teid"])}'
+                f'{int_to_hex4(sess["qfi"])}')
+            items.append({'pDUSessionID': sess['pdu_sess_id'],
+                          'pDUSessionResourceSetupResponseTransfer': transfer})
+        # id-PDUSessionResourceSetupListCxtRes = 72 per TS 38.413 (73 is
+        # id-PDUSessionResourceSetupListSUReq; using the wrong id makes the AMF
+        # silently drop the IE and the SMF never learns the gNB DL tunnel).
+        IEs.append({'id': 72, 'criticality': 'ignore',
+                    'value': ('PDUSessionResourceSetupListCxtRes', items)})
     val = ('successfulOutcome', {'procedureCode': 14, 'criticality': 'ignore', 'value': ('InitialContextSetupResponse', {'protocolIEs': IEs})})
     return val
 
-def RegistrationCompleteMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, ran_ue_ngap_id=1, tac="000001", ciphAlgo=0, ntegAlgo=2):
+def RegistrationCompleteMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, ran_ue_ngap_id=1, tac="000001", ciphAlgo=0, ntegAlgo=2, seqn=0):
     # Use the helper functions for cleaner implementation
     regCompleteMsg = fgmm_registration_complete_message()
-    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, regCompleteMsg)
+    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, regCompleteMsg, seqn=seqn)
     nas_encoded = secProtNasMsg.hex()
     
     IEs = []
@@ -514,11 +658,11 @@ def RegistrationCompleteMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, 
     val = ('initiatingMessage', {'procedureCode': 46, 'criticality': 'ignore', 'value': ('UplinkNASTransport', {'protocolIEs': IEs})})
     return val
 
-def PDUSessionEstablishmentRequestMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, slices, dnn, ran_ue_ngap_id=1, tac="000001", ciphAlgo=0, ntegAlgo=2, gnb_id=1, pdu_sess_id=1):
+def PDUSessionEstablishmentRequestMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, slices, dnn, ran_ue_ngap_id=1, tac="000001", ciphAlgo=0, ntegAlgo=2, gnb_id=1, pdu_sess_id=1, seqn=0):
     # Use the helper functions for cleaner implementation following original pattern
     pduSessEstablishmentReq = fgsm_pdu_session_establishment_request_message(pdu_sess_id=pdu_sess_id)
     ulNasTransportMsg = fgmm_ul_nas_transport_message(pduSessEstablishmentReq, dnn=dnn, snssai=slices, pdu_sess_id=pdu_sess_id)
-    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ulNasTransportMsg, is_pdu=True)
+    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ulNasTransportMsg, is_pdu=True, seqn=seqn)
     
     nas_encoded = secProtNasMsg.hex()
     IEs = []
@@ -530,17 +674,58 @@ def PDUSessionEstablishmentRequestMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, 
     val = ('initiatingMessage', {'procedureCode': 46, 'criticality': 'ignore', 'value': ('UplinkNASTransport', {'protocolIEs': IEs})})
     return val
 
+def decode_transport_layer_address(raw_address):
+    """Decode an NGAP/S1AP TransportLayerAddress into an IPv4/IPv6 string."""
+    if raw_address is None:
+        return None
+    raw = raw_address.get_val() if hasattr(raw_address, 'get_val') else raw_address
+    try:
+        if isinstance(raw, tuple) and len(raw) == 2:
+            int_val, bit_len = raw
+            if bit_len == 32:
+                return str(ipaddress.IPv4Address(int_val))
+            if bit_len == 128:
+                return str(ipaddress.IPv6Address(int_val))
+        elif isinstance(raw, (bytes, bytearray)):
+            if len(raw) in (4, 16):
+                return str(ipaddress.ip_address(bytes(raw)))
+        elif isinstance(raw, int):
+            return str(ipaddress.IPv4Address(raw))
+        elif isinstance(raw, str):
+            if len(raw) in (32, 128) and set(raw) <= {'0', '1'}:
+                return str(ipaddress.ip_address(int(raw, 2)))
+            return str(ipaddress.ip_address(raw))
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def PDUSessionResourceSetupRequestMessage(pdu_dict):
+    # Both IE variants share the same item structure (pDUSessionID /
+    # pDUSessionNAS-PDU / pDUSessionResourceSetupRequestTransfer):
+    # - PDUSessionResourceSetupListSUReq: used by PDU Session Resource Setup Request
+    # - PDUSessionResourceSetupListCxtReq: used by free5gc inside InitialContextSetupRequest
     PDUSessionResourceSetupListSUReq = None
     for IE in pdu_dict['value'][1]['protocolIEs']:
-        if IE['value'][0] == 'PDUSessionResourceSetupListSUReq':
+        if IE['value'][0] in ('PDUSessionResourceSetupListSUReq',
+                              'PDUSessionResourceSetupListCxtReq'):
             PDUSessionResourceSetupListSUReq = IE['value'][1]
             break
     if PDUSessionResourceSetupListSUReq is None:
-        return None, None, None, None, None, None
+        return None, None, None, None, None, None, None
         
-    PDUSessID = PDUSessionResourceSetupListSUReq[0]['pDUSessionID']
-    pDUSessionNAS_PDU = PDUSessionResourceSetupListSUReq[0]['pDUSessionNAS-PDU'][7:]
+    _item0 = PDUSessionResourceSetupListSUReq[0]
+    from loguru import logger as _dbg0
+    _dbg0.debug(f"PDU setup item keys (variant): {list(_item0.keys())}")
+    PDUSessID = _item0['pDUSessionID']
+    # SUReq item uses 'pDUSessionNAS-PDU'; the CxtReq variant (free5gc inside
+    # InitialContextSetupRequest) uses 'nAS-PDU' + 's-NSSAI'
+    if 'pDUSessionNAS-PDU' in _item0:
+        pDUSessionNAS_PDU = _item0['pDUSessionNAS-PDU'][7:]
+    elif 'nAS-PDU' in _item0:
+        pDUSessionNAS_PDU = _item0['nAS-PDU'][7:]
+    else:
+        pDUSessionNAS_PDU = None
     
     try:
         from pycrate_mobile.TS24501_FGMM import FGMMDLNASTransport
@@ -568,11 +753,38 @@ def PDUSessionResourceSetupRequestMessage(pdu_dict):
     ipv4_str = f'{oct1}.{oct2}.{oct3}.{oct4}'
     
     PDUSessionResourceSetupRequestTransfer = PDUSessionResourceSetupListSUReq[0]['pDUSessionResourceSetupRequestTransfer'][1]['protocolIEs']
+    
+    # Debug: dump ALL transfer IEs
+    from loguru import logger as _dbg
+    _dbg.info(f"=== PDU Session Resource Setup Transfer IEs ===")
+    for _ie in PDUSessionResourceSetupRequestTransfer:
+        _dbg.info(f"  IE id={_ie['id']}, value[0]={_ie['value'][0] if isinstance(_ie['value'], (list,tuple)) else type(_ie['value'])}")
+    
     ie_139 = next(ie for ie in PDUSessionResourceSetupRequestTransfer if ie['id'] == 139)
+    _transfer = ie_139['value'][1][1]
+    _dbg.info(f"ie_139 type: {type(_transfer)}")
+    _dbg.info(f"ie_139 keys: {list(_transfer.keys()) if hasattr(_transfer, 'keys') else 'N/A'}")
+    
+    # Dump full ie_139 value structure
+    _dbg.info(f"ie_139['value'] type: {type(ie_139['value'])}, len: {len(ie_139['value'])}")
+    for _i, _v in enumerate(ie_139['value']):
+        _dbg.info(f"  ie_139['value'][{_i}]: type={type(_v)}, val={repr(_v)[:200]}")
+    
+    # Access GTP-TEID
     gTP_TEID = ie_139['value'][1][1]['gTP-TEID']
+    _dbg.info(f"gTP_TEID raw: {repr(gTP_TEID)} (type={type(gTP_TEID)})")
+    if hasattr(gTP_TEID, 'get_val'):
+        _teid_val = gTP_TEID.get_val()
+        _dbg.info(f"gTP_TEID.get_val(): {repr(_teid_val)} (type={type(_teid_val)})")
+    
+    # Extract UPF transport layer address (N3 tunnel endpoint IP)
+    upf_addr_raw = ie_139['value'][1][1].get('transportLayerAddress')
+    _dbg.info(f"transportLayerAddress raw: {repr(upf_addr_raw)} (type={type(upf_addr_raw).__name__})")
+    upf_ip_str = decode_transport_layer_address(upf_addr_raw)
+    _dbg.info(f"UPF IP extraction result: upf_ip={upf_ip_str}, gTP_TEID_hex={gTP_TEID.hex() if hasattr(gTP_TEID, 'hex') else repr(gTP_TEID)}")
     ie_136 = next(ie for ie in PDUSessionResourceSetupRequestTransfer if ie['id'] == 136)
     qosFlowIdentifier = ie_136['value'][1][0]['qosFlowIdentifier']
-    return ipv4_str, gTP_TEID, qosFlowIdentifier, snssai_dict, DNN, PDUSessID
+    return ipv4_str, gTP_TEID, qosFlowIdentifier, snssai_dict, DNN, PDUSessID, upf_ip_str
 
 def PDUSessResourceSetupResponseMessage(amf_ue_ngap_id, qosFlowIdentifier, plmn_bcd, gnb_ip="192.168.55.9", gnb_teid=2, ran_ue_ngap_id=1, tac="000001", pdu_sess_id=1):
     ip_obj = ipaddress.ip_address(gnb_ip)
@@ -717,12 +929,12 @@ def fgmm_deregistration_request_message(guti=None, switch_off=False):
 
 def DeregistrationRequestMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, tac,
                                  ciphAlgo, ntegAlgo, gnb_nr_cell_id, ran_ue_ngap_id,
-                                 guti=None):
+                                 guti=None, seqn=0):
     """
     Build NGAP UplinkNASTransport containing Deregistration Request (NAS type 0x45).
     """
     dereg_nas = fgmm_deregistration_request_message(guti=guti, switch_off=False)
-    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, dereg_nas)
+    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, dereg_nas, seqn=seqn)
 
     IEs = []
     IEs.append({'id': 10, 'criticality': 'reject', 'value': ('AMF-UE-NGAP-ID', amf_ue_ngap_id)})
@@ -798,13 +1010,13 @@ def fgmm_ul_nas_transport_for_release(pdu_sess_release_msg, pdu_sess_id=1):
 
 def PDUSessionReleaseRequestMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, tac,
                                     ciphAlgo, ntegAlgo, gnb_nr_cell_id, ran_ue_ngap_id,
-                                    pdu_sess_id=1):
+                                    pdu_sess_id=1, seqn=0):
     """
     Build NGAP UplinkNASTransport containing PDU Session Release Request (NAS 0xd1).
     """
     release_req = fgsm_pdu_session_release_request_message(pdu_sess_id)
     ul_transport = fgmm_ul_nas_transport_for_release(release_req, pdu_sess_id)
-    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ul_transport)
+    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ul_transport, seqn=seqn)
 
     IEs = []
     IEs.append({'id': 10, 'criticality': 'reject', 'value': ('AMF-UE-NGAP-ID', amf_ue_ngap_id)})
@@ -838,13 +1050,13 @@ def PDUSessionReleaseCommandHandler(pdu_dict):
 
 def PDUSessionReleaseCompleteUplinkMessage(amf_ue_ngap_id, k_nas_int, k_nas_enc, plmn_bcd, tac,
                                            ciphAlgo, ntegAlgo, gnb_nr_cell_id, ran_ue_ngap_id,
-                                           pdu_sess_id=1):
+                                           pdu_sess_id=1, seqn=0):
     """
     Build NGAP UplinkNASTransport containing PDU Session Release Complete (NAS 0xd4).
     """
     release_complete = fgsm_pdu_session_release_complete_message(pdu_sess_id)
     ul_transport = fgmm_ul_nas_transport_for_release(release_complete, pdu_sess_id)
-    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ul_transport)
+    secProtNasMsg = fgmm_security_protected_nas_message(ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, ul_transport, seqn=seqn)
 
     IEs = []
     IEs.append({'id': 10, 'criticality': 'reject', 'value': ('AMF-UE-NGAP-ID', amf_ue_ngap_id)})
@@ -912,7 +1124,7 @@ def fgmm_service_request_message(guti=None, service_type=1):
 
 
 def ServiceRequestMessage(plmn_bcd, tac, guti, k_nas_enc, k_nas_int,
-                           ciphAlgo, ntegAlgo, gnb_nr_cell_id, ran_ue_ngap_id):
+                           ciphAlgo, ntegAlgo, gnb_nr_cell_id, ran_ue_ngap_id, seqn=0):
     """
     Build NGAP InitialUEMessage (proc 15) containing Service Request NAS (type 0x4c).
     
@@ -922,7 +1134,7 @@ def ServiceRequestMessage(plmn_bcd, tac, guti, k_nas_enc, k_nas_int,
     """
     srv_req_nas = fgmm_service_request_message(guti=guti, service_type=1)
     secProtNasMsg = fgmm_security_protected_nas_message(
-        ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, srv_req_nas, is_service_request=True
+        ciphAlgo, ntegAlgo, k_nas_enc, k_nas_int, srv_req_nas, is_service_request=True, seqn=seqn
     )
 
     # Extract 5G-S-TMSI for NGAP-level IE (FiveG-S-TMSI SEQUENCE: AMFSetID + AMFPointer + FiveG-TMSI)

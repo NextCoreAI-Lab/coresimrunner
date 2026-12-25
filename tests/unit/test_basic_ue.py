@@ -40,7 +40,7 @@ def test_basic_functionality():
         ue = IntegratedUE(
             mcc="460",
             mnc="99", 
-            imsi_suffix10="0000000001",
+            imsi="460990000000001",
             ran_ue_ngap_id=1,
             gnb_nr_cell_id=1,
             gnb_address="127.0.0.1",

@@ -8,7 +8,6 @@ response messages to be queued by the eNB's sender thread.
 """
 
 import sys
-import os
 import socket
 import struct
 import time
@@ -16,17 +15,7 @@ from binascii import hexlify, unhexlify
 from typing import List, Tuple, Optional
 from loguru import logger
 
-
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 try:
     from pycrate_asn1dir import S1AP
     from pycrate_asn1rt.utils import *
@@ -58,25 +47,30 @@ from coresimrunner.integration.integrated_4g_messages import (
 from coresimrunner.integration.eNAS import (
     nas_encode, nas_decode, encode_imsi, encode_imei, encode_guti, bcd,
     decode_pdn_address, decode_apn, decode_eps_mobile_identity,
+    decode_pcscf_addresses,
 )
-from coresimrunner.integration.integrated_messages import plmn_bcd_encode
+from coresimrunner.integration.integrated_messages import (
+    plmn_bcd_encode, validate_imsi, decode_transport_layer_address,
+)
 import socket as _socket
 
 
 def _format_sgw_addr(addr):
-    """Convert SGW transport address to human-readable IP string."""
+    """Convert an S1AP transport address to a human-readable IP string."""
     if addr is None:
         return 'N/A'
-    if isinstance(addr, int):
-        try:
-            return _socket.inet_ntoa(struct.pack('!I', addr))
-        except (struct.error, OSError):
-            return str(addr)
-    if isinstance(addr, bytes):
-        if len(addr) == 4:
-            return _socket.inet_ntoa(addr)
-        return addr.hex()
-    return str(addr)
+    return decode_transport_layer_address(addr) or str(addr)
+
+
+def _teid_hex(teid):
+    """Normalize a GTP-TEID for the GTP-U tunnel implementation."""
+    if hasattr(teid, 'get_val'):
+        teid = teid.get_val()
+    if isinstance(teid, bytes):
+        return teid.hex()
+    if isinstance(teid, int):
+        return f'{teid:08x}'
+    return str(teid) if teid is not None else None
 
 
 def _format_teid(teid):
@@ -104,7 +98,7 @@ class Integrated4GUE:
     def __init__(self,
                  mcc: str,
                  mnc: str,
-                 imsi_suffix10: str,
+                 imsi: str,
                  enb_ue_s1ap_id: int,
                  enb_address: str,
                  mme_address: str,
@@ -112,6 +106,8 @@ class Integrated4GUE:
                  ki: str = "12341234123412341234123412340000",
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
                  apn: str = "internet",
+                 enable_ims: bool = False,
+                 ims_apn: str = "ims",
                  tac: str = "0001",
                  imeisv: str = "4370816125816151",
                  op: bool = False,
@@ -129,10 +125,14 @@ class Integrated4GUE:
         self.opc = unhexlify(opc)
         if op:
             self._calc_opc_from_k_op()
-        self.imsi_suffix10 = imsi_suffix10
-        self.supi = f"{mcc}{mnc}{imsi_suffix10.zfill(10)}"
+        # The IMSI is carried in its full 15-digit form (MCC + MNC + MSIN) and
+        # validated against the PLMN it must belong to.
+        self.imsi = validate_imsi(imsi, mcc + mnc)
+        self.supi = self.imsi
         self.imeisv = imeisv
         self.apn = apn
+        self.enable_ims = enable_ims
+        self.ims_apn = ims_apn
         self.attach_type = attach_type
         self.pdp_type = pdp_type
 
@@ -188,6 +188,22 @@ class Integrated4GUE:
         self.pdn_address_ipv4 = None
         self.pdn_address_ipv6 = None
 
+        # Independent PDN and E-RAB state. The IMS user-plane endpoint is
+        # learned from S1AP, never from a static UPF/SGW configuration value.
+        self.pdn_sessions = {}
+        self.erab_sessions = {}
+        self.pending_pti_apn = {}
+        self.next_pti = 1
+        self.ims_pdn_requested = False
+        self.ims_pdn_connected = False
+        self.ims_pdn_error = None
+        self.ims_ipv4 = None
+        self.ims_ipv6 = None
+        self.ims_sgw_ip = None
+        self.ims_sgw_teid = None
+        self.ims_pcscf_ip = None
+        self.ims_pcscf_ipv6 = None
+
         # Identity
         self.encoded_imsi = encode_imsi(self.supi)
         self.encoded_imei = encode_imei(imeisv)
@@ -237,6 +253,136 @@ class Integrated4GUE:
             format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
         )
         logger.debug(f"4G UE initialized: IMSI={self.supi}, ENB-UE-S1AP-ID={self.enb_ue_s1ap_id}")
+
+    # ------------------------------------------------------------------
+    # PDN and bearer state
+    # ------------------------------------------------------------------
+
+    def _activate_bearer(self, eps_bearer_id, apn=None, bearer_type=0):
+        if eps_bearer_id in self.eps_bearer_identity:
+            idx = self.eps_bearer_identity.index(eps_bearer_id)
+            self.eps_bearer_state[idx] = 1
+            if apn is not None:
+                while len(self.eps_bearer_apn) <= idx:
+                    self.eps_bearer_apn.append(None)
+                self.eps_bearer_apn[idx] = apn
+            return
+        self.eps_bearer_identity.append(eps_bearer_id)
+        self.eps_bearer_type.append(bearer_type)
+        self.eps_bearer_state.append(1)
+        self.eps_bearer_apn.append(apn)
+
+    def _learn_pcscf(self, session, *containers):
+        for container in containers:
+            if not container:
+                continue
+            try:
+                addresses = decode_pcscf_addresses(container)
+            except ValueError as exc:
+                logger.warning(f"4G UE {self.supi} invalid PCO P-CSCF data: {exc}")
+                continue
+            for family in ('ipv4', 'ipv6'):
+                key = f'pcscf_{family}'
+                for address in addresses[family]:
+                    if address not in session[key]:
+                        session[key].append(address)
+
+    def _refresh_ims_session(self):
+        session = self.pdn_sessions.get(self.ims_apn)
+        if not session:
+            return
+        self.ims_ipv4 = session.get('ipv4')
+        self.ims_ipv6 = session.get('ipv6')
+        self.ims_pdn_connected = bool(session.get('connected'))
+        self.ims_pcscf_ip = next(iter(session.get('pcscf_ipv4', [])), None)
+        self.ims_pcscf_ipv6 = next(iter(session.get('pcscf_ipv6', [])), None)
+        erab = self.erab_sessions.get(session.get('eps_bearer_id'))
+        if erab:
+            self.ims_sgw_ip = erab.get('sgw_ip')
+            self.ims_sgw_teid = erab.get('sgw_teid')
+
+    def _record_default_bearer(self, ies):
+        details = {
+            'eps_bearer_id': 0, 'pti': 0, 'apn': None,
+            'ipv4': None, 'ipv6': None, 'pco': None, 'epco': None,
+        }
+        for item in ies:
+            name, value = item[0], item[1]
+            if name == 'eps bearer identity':
+                details['eps_bearer_id'] = value
+            elif name == 'procedure transaction identity':
+                details['pti'] = value
+            elif name == 'pdn address':
+                for pdn_item in decode_pdn_address(value):
+                    if pdn_item[0] in ('ipv4', 'ipv6'):
+                        details[pdn_item[0]] = pdn_item[1]
+            elif name == 'access point name':
+                apn_info = decode_apn(value)
+                if apn_info:
+                    details['apn'] = apn_info[0][1]
+            elif name == 'protocol configuration options':
+                details['pco'] = value
+            elif name == 'extended protocol configuration options':
+                details['epco'] = value
+
+        pti = details['pti']
+        apn = details['apn'] or self.pending_pti_apn.get(pti) or self.apn
+        session = self.pdn_sessions.setdefault(apn, {
+            'apn': apn, 'connected': False, 'pcscf_ipv4': [], 'pcscf_ipv6': [],
+        })
+        session.update({
+            'eps_bearer_id': details['eps_bearer_id'],
+            'pti': pti,
+            'ipv4': details['ipv4'],
+            'ipv6': details['ipv6'],
+            'connected': bool(details['ipv4'] or details['ipv6']),
+        })
+        self._learn_pcscf(session, details['pco'], details['epco'])
+        self._activate_bearer(details['eps_bearer_id'], apn)
+
+        if apn == self.apn:
+            self.pdn_address_ipv4 = details['ipv4']
+            self.pdn_address_ipv6 = details['ipv6']
+            self.pdn_connected = session['connected']
+        self.pending_pti_apn.pop(pti, None)
+        self._refresh_ims_session()
+        details['apn'] = apn
+        details['session'] = session
+        return details
+
+    def _store_erab(self, erab):
+        erab_id = erab.get('e-RAB-ID')
+        if erab_id is None:
+            return
+        sgw_ip = decode_transport_layer_address(erab.get('sgw_addr'))
+        sgw_teid = _teid_hex(erab.get('sgw_teid'))
+        entry = dict(erab)
+        entry.update({'sgw_ip': sgw_ip, 'sgw_teid': sgw_teid})
+        self.erab_sessions[erab_id] = entry
+        if erab_id in self.rab_id:
+            idx = self.rab_id.index(erab_id)
+            self.sgw_gtp_address[idx] = erab.get('sgw_addr')
+            self.sgw_teid[idx] = erab.get('sgw_teid')
+        else:
+            self.rab_id.append(erab_id)
+            self.sgw_gtp_address.append(erab.get('sgw_addr'))
+            self.sgw_teid.append(erab.get('sgw_teid'))
+        self._refresh_ims_session()
+        logger.info(
+            f"[4G UE {self.supi}] E-RAB setup: E-RAB={erab_id}, "
+            f"SGW-TEID={_format_teid(erab.get('sgw_teid'))}, "
+            f"SGW-Addr={sgw_ip or 'N/A'}"
+        )
+
+    def _maybe_request_ims_pdn(self):
+        if (not self.enable_ims or self.ims_apn == self.apn
+                or self.ims_pdn_requested or self.ims_pdn_connected):
+            return None
+        pti = self.next_pti
+        self.next_pti = self.next_pti % 255 + 1
+        self.ims_pdn_requested = True
+        logger.info(f"4G UE {self.supi} requesting IMS PDN (APN={self.ims_apn}, PTI={pti})")
+        return self._build_pdn_connectivity_nas(self.ims_apn, pti)
 
     # ------------------------------------------------------------------
     # Public API
@@ -390,16 +536,7 @@ class Integrated4GUE:
 
         # Store bearer info
         for erab in erab_list:
-            if erab['e-RAB-ID'] is not None:
-                self.rab_id.append(erab['e-RAB-ID'])
-                self.sgw_gtp_address.append(erab.get('sgw_addr'))
-                self.sgw_teid.append(erab.get('sgw_teid'))
-                logger.info(
-                    f"[4G UE {self.supi}] EPS session established: "
-                    f"E-RAB={erab['e-RAB-ID']}, "
-                    f"SGW-TEID={_format_teid(erab.get('sgw_teid'))}, "
-                    f"SGW-Addr={_format_sgw_addr(erab.get('sgw_addr'))}"
-                )
+            self._store_erab(erab)
 
         messages = []
 
@@ -435,7 +572,7 @@ class Integrated4GUE:
         """Handle E-RABSetupRequest – parse E-RAB list, build response, process NAS."""
         mme_ue_s1ap_id = None
         erab_list = []
-        nas_pdu = None
+        nas_pdus = []
 
         for ie in IEs:
             if ie['id'] == 0:   # MME-UE-S1AP-ID
@@ -456,30 +593,27 @@ class Integrated4GUE:
                             sgw_addr = sgw_transport
                     if sgw_teid_val:
                         sgw_teid = sgw_teid_val
+                    # TS 36.413: the ESM message accompanying the E-RAB
+                    # (e.g. Activate Default EPS Bearer Context) is carried
+                    # inside each E-RAB item, not as a top-level ProtocolIE.
+                    item_nas = erab_val.get('nAS-PDU')
+                    if item_nas:
+                        nas_pdus.append(item_nas)
                     erab_list.append({'e-RAB-ID': erab_id, 'sgw_addr': sgw_addr, 'sgw_teid': sgw_teid})
-            elif ie['id'] == 26:  # NAS-PDU
-                nas_pdu = ie['value'][1]
+            elif ie['id'] == 26:  # NAS-PDU (top-level; some MMEs use this)
+                nas_pdus.append(ie['value'][1])
 
         if mme_ue_s1ap_id is not None:
             self.mme_ue_s1ap_id = mme_ue_s1ap_id
 
         # Store bearer info
         for erab in erab_list:
-            if erab['e-RAB-ID'] is not None:
-                self.rab_id.append(erab['e-RAB-ID'])
-                self.sgw_gtp_address.append(erab.get('sgw_addr'))
-                self.sgw_teid.append(erab.get('sgw_teid'))
-                logger.info(
-                    f"[4G UE {self.supi}] E-RAB setup: "
-                    f"E-RAB={erab['e-RAB-ID']}, "
-                    f"SGW-TEID={_format_teid(erab.get('sgw_teid'))}, "
-                    f"SGW-Addr={_format_sgw_addr(erab.get('sgw_addr'))}"
-                )
+            self._store_erab(erab)
 
         messages = []
 
         # Process embedded NAS if present
-        if nas_pdu is not None:
+        for nas_pdu in nas_pdus:
             nas_responses = self._process_downlink_nas(nas_pdu)
             for nas_resp in nas_responses:
                 pdu_value = UplinkNASTransport({
@@ -622,6 +756,8 @@ class Integrated4GUE:
             return self._handle_esm_information_request(ies)
         elif message_type == 208:  # PDN Connectivity Accept
             return self._handle_pdn_connectivity_accept(ies)
+        elif message_type == 209:  # PDN Connectivity Reject
+            return self._handle_pdn_connectivity_reject(ies)
         else:
             logger.warning(f"4G UE {self.supi} unhandled ESM message type: {message_type}")
             return []
@@ -720,11 +856,9 @@ class Integrated4GUE:
         return [protected]
 
     def _handle_attach_accept(self, ies):
-        """
-        Handle Attach Accept (message type 66).
-        Parse GUTI, PDN info, bearer info, send Attach Complete.
-        """
+        """Handle Attach Accept and, when enabled, request the separate IMS PDN."""
         eps_bearer_id = 0
+        bearer_pti = 0
         logger.debug(f"4G UE {self.supi} ies: {ies}")
         for item in ies:
             if item[0] == 'guti':
@@ -735,40 +869,14 @@ class Integrated4GUE:
                         self.s_tmsi = g[1]
                 logger.debug(f"---4G UE {self.supi} received GUTI")
             elif item[0] == 'esm message container':
-                # The ESM container holds an Activate Default EPS Bearer Context Request
-                esm_decoded = item[1]
-                # Extract bearer identity from the ESM message
-                for esm_item in esm_decoded:
-                    if esm_item[0] == 'eps bearer identity':
-                        eps_bearer_id = esm_item[1]
-                    elif esm_item[0] == 'pdn address':
-                        pdn_info = decode_pdn_address(esm_item[1])
-                        
-                        for pdn_item in pdn_info:
-                            if pdn_item[0] == 'ipv4':
-                                self.pdn_address_ipv4 = pdn_item[1]
-                            elif pdn_item[0] == 'ipv6':
-                                self.pdn_address_ipv6 = pdn_item[1]
-                        # PDN address found in ESM container → PDN connected
-                        if self.pdn_address_ipv4 or self.pdn_address_ipv6:
-                            self.pdn_connected = True
-                    elif esm_item[0] == 'access point name':
-                        apn_info = decode_apn(esm_item[1])
-                        if apn_info:
-                            logger.debug(f"4G UE {self.supi} APN: {apn_info[0][1]}")
-            elif item[0] == 'eps attach result':
-                pass
-
-        if eps_bearer_id not in self.eps_bearer_identity:
-            self.eps_bearer_identity.append(eps_bearer_id)
-            self.eps_bearer_type.append(0)  # default bearer
-            self.eps_bearer_state.append(1)  # active
+                details = self._record_default_bearer(item[1])
+                eps_bearer_id = details['eps_bearer_id']
+                bearer_pti = details['pti']
 
         self.ue_state |= 0x4
         self.registered = True
         logger.info(f"4G UE {self.supi} Attach Accept received (bearer={eps_bearer_id}, "
                      f"IPv4={self.pdn_address_ipv4})")
-        # Print detailed session information
         logger.info(f"[4G UE {self.supi}] Registration complete")
         logger.info(f"    IMSI:        {self.supi}")
         logger.info(f"    IPv4:        {self.pdn_address_ipv4 or 'N/A'}")
@@ -776,15 +884,11 @@ class Integrated4GUE:
         logger.info(f"    APN/DNN:     {self.apn}")
         logger.info(f"    Bearer ID:   {eps_bearer_id}")
 
-        # Build Attach Complete (with embedded Activate Default Bearer Accept)
-        attach_complete_plain = nas_attach_complete(eps_bearer_id)
-        protected = self._process_uplink_nas(attach_complete_plain)
-
-        messages = [protected]
-
-        # Optionally send PDN Connectivity Request for additional PDN
-        # (for the default bearer, the MME typically assigns it in the Attach Accept)
-
+        attach_complete_plain = nas_attach_complete(eps_bearer_id, pti=bearer_pti)
+        messages = [self._process_uplink_nas(attach_complete_plain)]
+        ims_request = self._maybe_request_ims_pdn()
+        if ims_request is not None:
+            messages.append(ims_request)
         return messages
 
     def _handle_identity_request(self, ies):
@@ -807,45 +911,24 @@ class Integrated4GUE:
 
     def _handle_activate_default_bearer(self, ies):
         """Handle Activate Default EPS Bearer Context Request (message type 193)."""
-        eps_bearer_id = 0
-
-        for item in ies:
-            if item[0] == 'eps bearer identity':
-                eps_bearer_id = item[1]
-            elif item[0] == 'pdn address':
-                pdn_info = decode_pdn_address(item[1])
-                for pdn_item in pdn_info:
-                    if pdn_item[0] == 'ipv4':
-                        self.pdn_address_ipv4 = pdn_item[1]
-                    elif pdn_item[0] == 'ipv6':
-                        self.pdn_address_ipv6 = pdn_item[1]
-            elif item[0] == 'access point name':
-                apn_info = decode_apn(item[1])
-                if apn_info:
-                    self.eps_bearer_apn.append(apn_info[0][1])
-
-        if eps_bearer_id not in self.eps_bearer_identity:
-            self.eps_bearer_identity.append(eps_bearer_id)
-            self.eps_bearer_type.append(0)
-            self.eps_bearer_state.append(1)
-
-        self.pdn_connected = True
+        details = self._record_default_bearer(ies)
+        eps_bearer_id = details['eps_bearer_id']
+        session = details['session']
         self.ue_state |= 0x8
-        logger.info(f"4G UE {self.supi} Activate Default Bearer (bearer={eps_bearer_id}, "
-                     f"IPv4={self.pdn_address_ipv4})")
-        # Print detailed bearer information
-        print(f"  [4G UE {self.supi}] Default Bearer activated")
-        print(f"    Bearer ID:   {eps_bearer_id}")
-        print(f"    IPv4:        {self.pdn_address_ipv4 or 'N/A'}")
-        if self.eps_bearer_apn:
-            print(f"    APN:         {self.eps_bearer_apn[-1]}")
-        for i, (teid, addr) in enumerate(zip(self.sgw_teid, self.sgw_gtp_address)):
-            print(f"    SGW-TEID:    {_format_teid(teid)} (E-RAB {i})")
-            print(f"    SGW-Addr:    {_format_sgw_addr(addr)} (E-RAB {i})")
-
-        accept = nas_activate_default_eps_bearer_context_accept(eps_bearer_id, None)
-        protected = self._process_uplink_nas(accept)
-        return [protected]
+        logger.info(
+            f"4G UE {self.supi} Activate Default Bearer "
+            f"(APN={details['apn']}, bearer={eps_bearer_id}, PTI={details['pti']}, "
+            f"IPv4={session.get('ipv4')}, P-CSCF={session['pcscf_ipv4']})"
+        )
+        erab = self.erab_sessions.get(eps_bearer_id, {})
+        logger.info(
+            f"    SGW-U: {erab.get('sgw_ip') or 'pending'}, "
+            f"SGW-TEID: {erab.get('sgw_teid') or 'pending'}"
+        )
+        accept = nas_activate_default_eps_bearer_context_accept(
+            eps_bearer_id, None, pti=details['pti']
+        )
+        return [self._process_uplink_nas(accept)]
 
     def _handle_activate_dedicated_bearer(self, ies):
         """Handle Activate Dedicated EPS Bearer Context Request (message type 197)."""
@@ -890,8 +973,9 @@ class Integrated4GUE:
             elif item[0] == 'procedure transaction identity':
                 pti = item[1]
 
-        apn_encoded = encode_apn(self.apn)
-        logger.debug(f"4G UE {self.supi} ESM Information Request")
+        apn = self.pending_pti_apn.get(pti, self.apn)
+        apn_encoded = encode_apn(apn)
+        logger.debug(f"4G UE {self.supi} ESM Information Request (APN={apn}, PTI={pti})")
         response = nas_esm_information_response(eps_bearer_id, pti, apn_encoded, None)
         protected = self._process_uplink_nas(response)
         return [protected]
@@ -904,6 +988,24 @@ class Integrated4GUE:
                 if apn_info:
                     logger.debug(f"4G UE {self.supi} PDN Connectivity Accept APN: {apn_info[0][1]}")
         self.pdn_connected = True
+        return []
+
+    def _handle_pdn_connectivity_reject(self, ies):
+        """Record a PDN Connectivity Reject (message type 209)."""
+        pti = 0
+        cause = None
+        for item in ies:
+            if item[0] == 'procedure transaction identity':
+                pti = item[1]
+            elif item[0] == 'esm cause':
+                cause = item[1]
+        apn = self.pending_pti_apn.pop(pti, None) or self.ims_apn
+        if apn == self.ims_apn:
+            self.ims_pdn_error = cause
+        logger.error(
+            f"4G UE {self.supi} PDN Connectivity Reject for APN={apn}, "
+            f"PTI={pti}, cause={cause}"
+        )
         return []
 
     def _handle_guti_reallocation(self, ies):
@@ -961,12 +1063,10 @@ class Integrated4GUE:
         cipher = AES.new(self.ki, AES.MODE_ECB)
         self.opc = bytes(a ^ b for a, b in zip(cipher.encrypt(self.opc), self.opc))
 
-    def send_pdn_connectivity_request(self, apn=None, pti=1):
-        """Generate a PDN Connectivity Request wrapped in UplinkNASTransport."""
-        target_apn = apn or self.apn
-        apn_encoded = encode_apn(target_apn)
+    def _build_pdn_connectivity_nas(self, apn, pti):
+        apn_encoded = encode_apn(apn)
         pco = nas_pco(self.pdp_type, self.pcscf_restoration)
-
+        self.pending_pti_apn[pti] = apn
         nas_msg = nas_pdn_connectivity_request(
             eps_bearer_identity=0,
             pti=pti,
@@ -974,8 +1074,14 @@ class Integrated4GUE:
             apn=apn_encoded,
             pco=pco,
         )
+        return self._process_uplink_nas(nas_msg)
 
-        protected_nas = self._process_uplink_nas(nas_msg)
+    def send_pdn_connectivity_request(self, apn=None, pti=1):
+        """Generate a PDN Connectivity Request wrapped in UplinkNASTransport."""
+        target_apn = apn or self.apn
+        if target_apn == self.ims_apn:
+            self.ims_pdn_requested = True
+        protected_nas = self._build_pdn_connectivity_nas(target_apn, pti)
 
         pdu_value = UplinkNASTransport({
             'MME-UE-S1AP-ID': self.mme_ue_s1ap_id,
@@ -998,19 +1104,29 @@ class Integrated4GUE:
             'ipv4': self.pdn_address_ipv4,
             'ipv6': self.pdn_address_ipv6,
             'apn': self.apn,
+            'pdn_sessions': {apn: dict(session) for apn, session in self.pdn_sessions.items()},
+            'ims_pdn_connected': self.ims_pdn_connected,
+            'ims_ipv4': self.ims_ipv4,
+            'ims_ipv6': self.ims_ipv6,
+            'ims_sgw_ip': self.ims_sgw_ip,
+            'ims_sgw_teid': self.ims_sgw_teid,
+            'ims_pcscf_ip': self.ims_pcscf_ip,
+            'ims_pcscf_ipv6': self.ims_pcscf_ipv6,
+            'ims_pdn_error': self.ims_pdn_error,
             'sgw_teid': self.sgw_teid,
             'sgw_gtp_address': self.sgw_gtp_address,
             'enb_address': self.enb_address,
             'bearers': [],
         }
         for i, bid in enumerate(self.eps_bearer_identity):
+            erab = self.erab_sessions.get(bid, {})
             bearer = {
                 'bearer_id': bid,
                 'type': 'default' if (i < len(self.eps_bearer_type) and self.eps_bearer_type[i] == 0) else 'dedicated',
                 'state': 'active' if (i < len(self.eps_bearer_state) and self.eps_bearer_state[i] == 1) else 'inactive',
                 'apn': self.eps_bearer_apn[i] if i < len(self.eps_bearer_apn) else None,
-                'sgw_teid': self.sgw_teid[i] if i < len(self.sgw_teid) else None,
-                'sgw_addr': self.sgw_gtp_address[i] if i < len(self.sgw_gtp_address) else None,
+                'sgw_teid': erab.get('sgw_teid'),
+                'sgw_addr': erab.get('sgw_ip'),
             }
             info['bearers'].append(bearer)
         return info

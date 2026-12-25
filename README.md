@@ -1,426 +1,166 @@
-# CoreSimRunner v1.1.0
+# CoreSimRunner
 
-**Multi-UE 5G/4G Core Network Testing Framework**
+[![Version](https://img.shields.io/badge/version-v1.4.0-blue)](https://github.com/NextCoreAI-Lab/coresimrunner/tree/v1.4.0)
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-green)](LICENSE)
+[![Open5GS supported](https://img.shields.io/badge/Open5GS-supported-orange)](docs/open5gs.md)
+[![Free5GC supported](https://img.shields.io/badge/Free5GC-supported-orange)](docs/free5gc.md)
 
-CoreSimRunner is a production-ready testing framework for automated subscriber provisioning, multi-UE registration, and session establishment testing against both **5G** and **4G** core networks. It supports **Free5GC** and **Open5GS** with concurrent provisioning (ThreadPoolExecutor), phase-based latency tracking, hybrid CLI + `.env` configuration, and detailed per-UE reporting.
+Automated 5G/4G core network testing tool: subscription provisioning,
+multi-UE registration, session establishment and VoNR/VoLTE IMS calls —
+against **Open5GS** and **Free5GC**.
 
-## 📋 Table of Contents
+## Features
 
-* [Features](#-features)
-* [Supported Core Networks](#-supported-core-networks)
-* [Prerequisites](#-prerequisites)
-* [Quick Start](#-quick-start)
-* [Usage Modes](#-usage-modes)
-* [Configuration](#-configuration)
-* [Output & Reporting](#-output--reporting)
-* [Performance & Scaling](#-performance--scaling)
-* [Troubleshooting](#-troubleshooting)
-* [Architecture](#-architecture)
-* [License](#-license)
+- **Subscription management**: concurrent provision / delete / delete-all
+- **5G**: multi-UE registration + PDU session establishment (NGAP/NAS over SCTP)
+- **4G**: multi-UE attach + EPS bearer establishment (S1AP/NAS over SCTP)
+- **Sequential registration** with GTP-U encapsulated NAS
+- **VoNR**: IMS SIP REGISTER and INVITE call through the UPF GTP-U tunnel
+  (UPF N3 address and TEID learned from the NGAP PDU Session Resource Setup)
+- **VoLTE**: the same IMS flow over 4G — IMS PDN activation + SGW-U endpoint
+  learned from S1AP E-RAB procedures, P-CSCF discovered via NAS PCO
+- **SMS over IMS** (TS 24.341): MO SMS via SIP MESSAGE carrying an RP-DATA PDU
+- **Self-contained CLI**: every option passed on the command line — no
+  configuration files needed (legacy `.env` support is deprecated)
 
-## ✨ Features
+## Installation
 
-### Core Functionality
-
-* **Concurrent Subscription Management**: ThreadPoolExecutor-based provisioning with tqdm progress bar (up to 20 concurrent workers)
-* **Multi-UE Concurrent Testing**: Simultaneously register and establish sessions for multiple UEs (1–100+)
-* **Real-time Monitoring**: Live progress tracking with configurable logging levels (`LOG_LEVEL` in `.env`)
-* **Compact Failure Reporting**: Range-formatted failure output (e.g., `Failed: 3/100, indices: 1-3, 5, 7-9`)
-* **Hybrid Configuration**: All parameters loadable from `.env` file, overridable via CLI arguments
-
-### 5G Capabilities
-
-* **5G SA Registration**: Full 5G registration procedure (NAS + NGAP)
-* **Dual PDU Session**: Optional second DNN via `ENABLE_IMS=true` (internet + IMS)
-* **PDU Session Establishment**: DNN-based PDU session setup with QoS flow and S-NSSAI
-* **NGAP Protocol**: Standard NGAP message construction and handling
-* **Slice Awareness**: S-NSSAI configuration support (SST + SD)
-
-### 4G LTE Capabilities
-
-* **4G Attach Procedure**: Full LTE attach with NAS security (EIA2/EIA0 + EEA0)
-* **EPS Bearer Establishment**: Default bearer setup with SGW TEID/address extraction
-* **S1AP Protocol**: S1 Setup, InitialUEMessage, InitialContextSetup, E-RAB Setup
-* **Milenage Authentication**: AUTN/RES verification, KASME derivation (3GPP PLMN encoding), NAS key generation
-
-### Phase-Based Latency Tracking
-
-Per-UE latency is measured at protocol milestones and reported as averages across all UEs:
-
-| Phase | Measurement |
-|----|----|
-| **RRC Connection** | Initial UE Message sent → First DL response from AMF |
-| **Auth + Security** | First DL response → Security Mode Complete sent |
-| **Registration** | Security Mode Complete → Registration Accept received |
-| **PDU Session 1** | Registration Accept → DNN1 session established |
-| **PDU Session 2** | DNN1 established → DNN2 (IMS) session established |
-| **Total** | Start → Final DNN established |
-
-## 🌐 Supported Core Networks
-
-| Core Network | Version | Status |
-|----|----|----|
-| **Free5GC** | v3.2+ | ✅ Production Ready |
-| **Open5GS** | v2.4+ | ✅ Production Ready |
-
-Both core networks support the same feature set with identical command-line interface.
-
-## 🛠 Prerequisites
-
-### System Requirements
-
-* **Operating System**: Linux (Ubuntu 20.04+ recommended)
-* **Python**: Python 3.8+
-* **Network**: Docker/Docker Compose for core network deployment
-* **Ports**: AMF 38412/SCTP (5G) or MME 36412/SCTP (4G) must be accessible
-
-### Dependencies
-
-* **pycrate**: ASN.1 encoding/decoding library (included in workspace)
-* **CryptoMobile**: 3GPP cryptographic algorithms (included in workspace)
-* **loguru**: Advanced logging library
-* **requests**: HTTP client for core network API calls
-
-All dependencies are automatically managed by the setup script.
-
-## 🚀 Quick Start
-
-### 1. Setup Dependencies
+Requires **Python 3.8+**, `git`, and one system library (needed to build
+`pysctp` when no matching wheel exists):
 
 ```bash
-cd /root/5gc/CoreSimRunner
-bash setup.sh
+sudo apt-get install libsctp-dev
 ```
 
-### 2. Verify Installation
+Install the package directly from GitHub:
 
 ```bash
-python3 test_imports.py
-# Should show all imports successful
+pip3 install git+https://github.com/NextCoreAI-Lab/coresimrunner.git@v1.4.0
 ```
 
-### 3. Configure Environment
+This one command also installs **all Python dependencies automatically**
+(`requests`, `pycrate`, `pysctp`, `loguru`, `tqdm`, `pycryptodome`, and
+`CryptoMobile`, the latter fetched from GitHub since it is not on PyPI).
+The `coresimrunner` command is ready to use right after installation.
 
-Edit `src/.env` to match your core network. All parameters can also be passed via CLI.
+## Environment Setup
 
-**5G Configuration:**
-
-```ini
-# Core network (single address for WebUI API + AMF/MME SCTP)
-CORE_ADDRESS=192.168.55.53
-GNB_ADDRESS=192.168.55.9
-
-# PLMN (MCC + MNC combined; MCC=PLMN[:3], MNC=PLMN[3:])
-PLMN=20893
-
-# Subscriber
-PERMANENT_KEY=8baf473f2f8fd09487cccbd7097c6862
-OPC_VALUE=8e27b6af0e692e750f32667a3b14605d
-DNN=internet
-SLICES={"SST": 1, "SD": "010203"}
-GNB_NR_CELL_ID=1
-ENABLE_IMS=false
-LOG_LEVEL=INFO
-```
-
-**4G Configuration (additional):**
-
-```ini
-ENB_ADDRESS=192.168.55.9
-MME_PORT=36412
-ENB_ID=1
-ENB_CELL_ID=1000000
-TAC=000001
-IMEISV=4370816125816151
-APN=internet
-```
-
-### 4. Run Basic Test
+Reference Docker Compose deployments are maintained in
+[NextCoreAI-Lab/5gc-deployments](https://github.com/NextCoreAI-Lab/5gc-deployments).
 
 ```bash
-cd src
-
-# Provision 5 subscribers
-python3 coresim_runner.py --mode provision --count 5 --core-network open5gs
-
-# Run 5G UE test (all params from .env)
-python3 coresim_runner.py --mode ue-test --core-network open5gs
-
-# Run 4G UE test (all params from .env)
-python3 coresim_runner.py --mode 4g-test --core-network open5gs
-
-# Cleanup (delete subscribers)
-python3 coresim_runner.py --mode provision --count 5 --delete --core-network open5gs
+git clone https://github.com/NextCoreAI-Lab/5gc-deployments.git
 ```
 
-## 🎯 Usage Modes
+> **Before starting Open5GS**, edit the selected deployment's Docker Compose
+> `.env` file. For VoNR, set `UPF_ADVERTISE_IP=172.22.0.8` (the `upf`
+> container IP); for VoLTE, set `SGWU_ADVERTISE_IP=172.22.0.6` (the `sgwu`
+> container IP). The advertised address must be reachable from the simulated
+> RAN host.
+```bash
+# Open5GS 5G + IMS (VoNR)
+docker compose -f 5gc-deployments/open5gs/vonr-2.8.1-gamma/sa-vonr-deploy-2.8.1-gamma.yaml up -d
 
-### Provision Mode
+# Open5GS 4G + IMS (VoLTE)
+docker compose -f 5gc-deployments/open5gs/volte-2.8.0/4g-volte-deploy.yaml up -d
 
-Manage subscriber profiles with concurrent execution and progress bar.
+# Free5GC 5G
+docker compose -f 5gc-deployments/free5gc/4.3.0/docker-compose.yaml up -d
+
+# Free5GC 5G + IMS (VoNR)
+docker compose -f 5gc-deployments/free5gc/4.3.0-vonr/docker-compose.yaml up -d
+```
+
+## Configuration
+
+Every option is a CLI flag; omitted flags fall back to built-in defaults.
+
+> **Deprecation notice**: reading options from `.env` files (including
+> `--env-file` and `--profile`) still works for backward compatibility,
+> but is **deprecated and will be removed in a future release**. New
+> usage should always pass the full parameter set on the command line.
+
+| Option | Description | Example |
+|--------|-------------|---------|
+| `--core-network` | `free5gc` or `open5gs` | `--core-network open5gs` |
+| `--core-address` | Core network IP (WebUI API + AMF/MME SCTP) | `--core-address 192.168.100.11` |
+| `--webui-port` | WebUI API port (Open5GS default 9999, Free5GC default 5000) | `--webui-port 9999` |
+| `--username`, `--password` | WebUI login credentials | `--username admin --password 1423` |
+| `--plmn` | MCC+MNC combined | `--plmn 46009` |
+| `--ki`, `--opc` | Subscriber authentication keys (Ki, OPc, hex) | `--ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f` |
+| `--gnb-address`, `--enb-address` | gNodeB, eNodeB IP | `--gnb-address 192.168.100.10`<br>`--enb-address 192.168.55.9` |
+| `--dnn`, `--apn` | Data network name (5G, 4G) | `--dnn internet`<br>`--apn internet` |
+| `--slices` | S-NSSAI as JSON (SD is a hex string) | `--slices '{"SST": 1, "SD": "010203"}'` |
+| `--enable-ims` | Also provision IMS subscribers to pyHSS; disabled by default | `--enable-ims` |
+| `--pyhss-address` | pyHSS REST API address (defaults to the core address) | `--pyhss-address 172.22.0.18` |
+| `--pcscf-ip`, `--pcscf-port` | Explicit P-CSCF override (otherwise learned from NGAP/S1AP signalling + NAS PCO) | `--pcscf-ip 172.22.0.21 --pcscf-port 5060` |
+| `--smsc`, `--sms-text`, `--sms-dest` | SMS over IMS (SMSC, message text, recipient) | `--smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678` |
+
+The UE identity is a full 15-digit IMSI (`MCC + MNC + MSIN`), always
+given on the command line:
+
+| Option | Meaning | Example |
+|--------|---------|---------|
+| `--start-imsi` | Single UE, or first of a `--count` range | `--start-imsi 460090000000001` |
+| `--imsi` | Explicit list (seq-reg, vonr, volte) | `--imsi 460090000000001 460090000000002` |
+| `--initial-imsi-index` | Provisioning index, fallback start IMSI | `--initial-imsi-index 1` |
+
+Precedence: `--start-imsi` → `--initial-imsi-index`; the index is
+expanded to a full IMSI using `--plmn`, and every value is validated as
+a 15-digit IMSI matching the PLMN.
+
+## Usage
+
+| Mode | Description |
+|------|-------------|
+| `provision` | add, `--delete`, `--delete-all` |
+| `ue-test` | 5G registration + PDU sessions |
+| `4g-test` | 4G attach + EPS bearers |
+| `seq-reg` | GTP-U sequential registration |
+| `vonr` | IMS registration, call, SMS |
+| `volte` | same IMS flow over 4G S1-U |
+
+
 
 ```bash
-# Create subscribers (concurrent, up to 20 workers)
-python3 coresim_runner.py --mode provision --count 100 --core-network free5gc
-# Progress: 100%|████████████████| 100/100 [00:03<00:00, 28.5sub/s]
-# Failed: 0/100
+# Add 5 subscriptions to Open5GS (including IMS/pyHSS)
+coresimrunner --mode provision --core-network open5gs --count 5 \
+        --core-address 192.168.100.11 --webui-port 9999 \
+        --username admin --password 1423 \
+        --plmn 46009 --initial-imsi-index 1 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f --enable-ims
 
-# Delete subscribers
-python3 coresim_runner.py --mode provision --count 100 --delete --core-network free5gc
+# Add 5 subscriptions to Free5GC(no ims)
+coresimrunner --mode provision --core-network free5gc --count 5 \
+        --core-address 192.168.55.211 --webui-port 5000 \
+        --username admin --password free5gc \
+        --plmn 46009 --initial-imsi-index 1 \
+        --ki 12341234123412341234123412340000 \
+        --opc 71a121bb69baf3c0cc53fb5038a0131f
 ```
+Run `coresimrunner --mode <provision|ue-test|4g-test|seq-reg|vonr|volte>`
+with the full parameter set. Copy-pasteable examples for every mode:
+[docs/open5gs.md](docs/open5gs.md#common-commands) /
+[docs/free5gc.md](docs/free5gc.md#common-commands).
 
-### 5G UE Test Mode
+Full option list and descriptions: `coresimrunner --help`.
 
-Multi-UE registration and PDU session testing.
+## License
 
-```bash
-# Minimal — all params from .env
-python3 coresim_runner.py --mode ue-test --core-network open5gs
+Copyright (c) 2026 CoreSimRunner Contributors
 
-# Override specific params via CLI
-python3 coresim_runner.py --mode ue-test --count 20 \
-    --gnb-address 192.168.55.9 --core-address 192.168.55.53 \
-    --dnn internet --log-level WARNING
-```
+CoreSimRunner is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
 
-### 4G UE Test Mode
+CoreSimRunner is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
 
-Multi-UE LTE attach and EPS bearer testing.
+You should have received a copy of the GNU General Public License along with
+CoreSimRunner. If not, see <https://www.gnu.org/licenses/>.
 
-```bash
-# Minimal — all params from .env
-python3 coresim_runner.py --mode 4g-test --core-network open5gs
-
-# Override specific params via CLI
-python3 coresim_runner.py --mode 4g-test --count 10 \
-    --enb-address 192.168.55.9 --core-address 192.168.55.53 \
-    --apn internet --tac 000001
-```
-
-### Configuration Precedence
-
-CLI arguments > `.env` file > built-in defaults. Any parameter can be set in `.env` and overridden on the command line.
-
-## ⚙️ Configuration
-
-### Environment Variables (`src/.env`)
-
-**Common Parameters:**
-
-| Parameter | Description | Default |
-|----|----|----|
-| `CORE_ADDRESS` | Core network IP (WebUI + AMF/MME) | *(required)* |
-| `WEBUI_PORT` | WebUI port for API access | `5000` |
-| `PLMN` | PLMN ID (MCC+MNC combined, e.g. `20893`) | `20893` |
-| `PERMANENT_KEY` | Subscriber authentication key (Ki) | *(see .env)* |
-| `OPC_VALUE` | Operator ciphered variant (OPc) | *(see .env)* |
-| `INITIAL_IMSI_INDEX` | Starting IMSI suffix | `1` |
-| `DEFAULT_SUBSCRIPTION_COUNT` | Default `--count` value | `2` |
-| `LOG_LEVEL` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` | `INFO` |
-
-**5G Parameters:**
-
-| Parameter | Description | Default |
-|----|----|----|
-| `GNB_ADDRESS` | gNodeB IP address | `192.168.55.9` |
-| `DNN` | Data Network Name | `internet` |
-| `SLICES` | Slice configuration JSON (SST + optional SD) | `{"SST": 1}` |
-| `GNB_NR_CELL_ID` | NR Cell ID | `1` |
-| `ENABLE_IMS` | Enable second PDU session (IMS DNN) | `false` |
-
-**4G Parameters:**
-
-| Parameter | Description | Default |
-|----|----|----|
-| `ENB_ADDRESS` | eNodeB IP address | `192.168.55.9` |
-| `MME_PORT` | MME SCTP port | `36412` |
-| `ENB_ID` | eNodeB ID | `1` |
-| `ENB_CELL_ID` | eNodeB Cell ID | `1000000` |
-| `TAC` | Tracking Area Code (hex, 6 chars) | `000001` |
-| `APN` | Access Point Name | `internet` |
-| `IMEISV` | IMEISV value | `4370816125816151` |
-
-### Command Line Arguments
-
-Override `.env` settings with command-line arguments:
-
-| Argument | Description | Example |
-|----|----|----|
-| `--mode` | Operation mode | `provision`, `ue-test`, `4g-test` |
-| `--count` | Number of UEs/subscribers | `1`, `10`, `100` |
-| `--core-network` | Core network type | `free5gc`, `open5gs` |
-| `--gnb-address` | gNodeB IP (5G) | `192.168.55.9` |
-| `--core-address` | Core network IP (AMF/MME/WebUI) | `192.168.55.53` |
-| `--enb-address` | eNodeB IP (4G) | `192.168.55.9` |
-| `--mme-port` | MME port (4G) | `36412` |
-| `--plmn` | PLMN ID (MCC+MNC) | `20893` |
-| `--dnn` | Data Network Name (5G) | `internet` |
-| `--apn` | Access Point Name (4G) | `internet` |
-| `--tac` | Tracking Area Code | `000001` |
-| `--log-level` | Logging verbosity | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `--delete` | Delete mode (provision only) | *(flag)* |
-
-## 📊 Output & Reporting
-
-### Provision Mode Output
-
-```
-Provisioning: 100%|████████████████| 100/100 [00:03<00:00, 28.5sub/s]
-INFO - Provisioned 100/100 successfully
-```
-
-On failure, compact range format is used:
-
-```
-WARNING - Failed: 5/100, indices: 3-5, 12, 45-46
-```
-
-### UE Test Mode Output
-
-```
-INFO | ============================================================
-INFO | Test Results Summary:
-INFO |   Total UEs: 10
-INFO |   Registered: 10
-INFO |   PDU Sessions Established: 10
-INFO |   Failed: 0
-INFO | ============================================================
-INFO |  --- Phase Latency (avg) ---
-INFO |   RRC Connection:  85.3ms
-INFO |   Auth+Security:   120.9ms
-INFO |   Registration:    84.2ms
-INFO |   PDU Session 1:   185.8ms
-INFO |   Total:           476.2ms
-INFO | ============================================================
-```
-
-### 4G Test Mode Output
-
-```
-INFO | ✓ UE 208930000000001 registered, EPS session: IPv4=172.28.0.3, SGW=10.200.1.1:2152, TEID=0x00000001
-INFO | ============================================================
-INFO | Test Results Summary (4G):
-INFO |   Total UEs: 10
-INFO |   Registered: 10
-INFO |   EPS Sessions Established: 10
-INFO |   Failed: 0
-INFO | ============================================================
-```
-
-## 🚀 Performance & Scaling
-
-### Recommended Configurations
-
-| UE Count | Log Level | Estimated Time | System Requirements |
-|----|----|----|----|
-| 1-10 | INFO | 5-15 seconds | 2 CPU, 4GB RAM |
-| 10-50 | WARNING | 15-60 seconds | 4 CPU, 8GB RAM |
-| 50-100 | ERROR | 1-3 minutes | 8 CPU, 16GB RAM |
-| 100+ | ERROR | 3-10 minutes | 16+ CPU, 32GB+ RAM |
-
-### Optimization Tips
-
-
-1. **Start Small**: Begin with 1-5 UEs to verify connectivity
-2. **Reduce Logging**: Use `WARNING` or `ERROR` log levels for large-scale tests
-3. **Monitor Resources**: Watch CPU, memory, and network usage during execution
-4. **Network Tuning**: Ensure sufficient SCTP buffer sizes for high concurrency
-5. **Cleanup Regularly**: Delete old subscriptions to prevent duplicates
-
-## 🐛 Troubleshooting
-
-### Common Issues & Solutions
-
-| Problem | Diagnosis | Solution |
-|----|----|----|
-| **Import Errors** | Missing dependencies | Run `bash setup.sh` |
-| **Connection Refused** | AMF not reachable | Check AMF status and port 38412 |
-| **Authentication Failed** | Invalid subscriber data | Verify KI/OPC match subscription |
-| **Timeout Errors** | Network congestion | Reduce UE count, increase timeout |
-| **Duplicate Subscriptions** | IMSI already exists | Delete existing subscriptions first |
-| **Too Many Files** | File descriptor limit | Run `ulimit -n 65536` |
-| **SCTP PPID Issues** | Wrong byte order | PPID must be set via `pysctp.sctp_send()` in network byte order |
-
-### Diagnostic Commands
-
-```bash
-# Test imports
-python3 -m tests.test_imports
-
-# Check AMF connectivity
-telnet 192.168.55.53 38412
-
-# View core network logs
-docker logs free5gc_amf -f  # Free5GC
-journalctl -u open5gs-amfd -f  # Open5GS
-
-# Capture NGAP traffic
-sudo tcpdump -i any port 38412 -w capture.pcap
-```
-
-### Debugging Steps
-
-
-1. Enable debug logging: `--log-level DEBUG` or set `LOG_LEVEL=DEBUG` in `.env`
-2. Verify subscription exists in core network WebUI
-3. Check network connectivity between gNodeB and AMF
-4. Review AMF logs for detailed error messages
-5. Validate configuration parameters in `.env`
-
-## 🏗 Architecture
-
-### Module Structure
-
-```
-CoreSimRunner/
-├── src/
-│   ├── core_network/                # Core network abstraction layer
-│   │   ├── core_network.py          # Base interface + _format_failed_range()
-│   │   ├── core_network_factory.py  # Factory pattern
-│   │   ├── free5gc_impl.py          # Free5GC: concurrent provisioning, tqdm
-│   │   └── open5gs_impl.py          # Open5GS: concurrent provisioning, tqdm
-│   ├── integration/                 # Protocol integration
-│   │   ├── integrated_gnb.py        # 5G gNodeB simulator (SCTP, NGAP)
-│   │   ├── integrated_ue.py         # 5G UE state machine + latency tracking
-│   │   ├── integrated_messages.py   # 5G NGAP/NAS message handling
-│   │   ├── integrated_4g_gnb.py     # 4G eNodeB simulator (S1AP)
-│   │   ├── integrated_4g_ue.py      # 4G UE state machine
-│   │   ├── integrated_4g_messages.py # 4G S1AP/NAS message handling
-│   │   └── eNAS.py                  # 4G NAS codec (encode/decode)
-│   ├── tests/                       # Unit tests (Milenage, NAS MAC, imports)
-│   ├── config_loader.py             # .env + JSON config management
-│   ├── coresim_runner.py            # Main CLI entry point
-│   └── ue_test_runner.py            # Multi-UE orchestrator + latency stats
-├── config/                          # Subscription templates
-│   ├── free5gc_subscription_template.json
-│   └── open5gs_subscription_template.json
-├── scripts/                         # Diagnostic scripts
-│   └── diagnose_nas_mac.py
-├── setup.sh                         # Dependency setup
-└── requirements.txt                 # Python dependencies
-```
-
-### Design Principles
-
-* **Separation of Concerns**: Core network logic separated from 5G/4G protocol implementation
-* **Factory Pattern**: Easy addition of new core network types
-* **Automatic Path Resolution**: No manual dependency configuration required
-* **Thread Safety**: Safe concurrent execution for multi-UE testing and provisioning
-* **Concurrent Provisioning**: `ThreadPoolExecutor` with up to 20 workers, `tqdm` progress bar
-* **Comprehensive Error Handling**: Graceful degradation and compact failure reporting
-
-## 📖 Wiki
-
-Full documentation is available in the [GitHub Wiki](https://github.com/hackeryounow/coresimrunner/wiki).
-
-## 📜 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-
----
-
-
-**CoreSimRunner v1.1.0***Production Ready • Concurrent Provisioning • Phase Latency Tracking • Cross-Platform*
-
-For support and issues, please visit the [GitHub Wiki](https://github.com/hackeryounow/coresimrunner/wiki) or open an issue.
+The full license text is in [LICENSE](LICENSE).

@@ -11,10 +11,15 @@ import re
 from typing import Dict, Any, Optional
 
 
+# Directory of the `coresimrunner` package. This module lives in its `runner`
+# subpackage, so the package directory is two levels up from this file. Keeping
+# _PACKAGE_DIR aimed at the package rather than at runner/ is what makes the
+# bundled .env and the profiles directory below resolve to exactly the same
+# places they did before the subpackage was introduced.
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # Default profiles directory (backend/data/profiles/)
-_DEFAULT_PROFILES_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "data", "profiles"
-)
+_DEFAULT_PROFILES_DIR = os.path.join(_PACKAGE_DIR, "..", "data", "profiles")
 
 
 class ConfigLoader:
@@ -25,7 +30,7 @@ class ConfigLoader:
     """
     
     def __init__(self, env_file: str = None, profile_name: str = None,
-                 profiles_dir: str = None):
+                 profiles_dir: str = None, overrides: Dict[str, str] = None):
         """Initialize the configuration loader.
         
         Args:
@@ -35,8 +40,11 @@ class ConfigLoader:
                          Resolved to {profiles_dir}/{profile_name}.env.
             profiles_dir: Directory containing profile .env files.
                          Defaults to backend/data/profiles/.
+            overrides: Runtime key-value overrides (e.g., from CLI args).
+                      These take precedence over values in the .env file.
         """
         self.profiles_dir = profiles_dir or os.path.normpath(_DEFAULT_PROFILES_DIR)
+        self._overrides: Dict[str, str] = dict(overrides or {})
         
         if env_file is not None:
             # Backward compatible: explicit file path
@@ -71,7 +79,22 @@ class ConfigLoader:
         if os.path.exists(default_path):
             return default_path
         
-        # Last resort: legacy .env in current directory
+        # Legacy .env in current working directory
+        if os.path.exists(".env"):
+            return ".env"
+        
+        # Last resort: .env shipped inside the installed package
+        # (allows running `coresim` from any directory after pip install)
+        packaged_env = os.path.join(_PACKAGE_DIR, ".env")
+        if os.path.exists(packaged_env):
+            return packaged_env
+        
+        # Installs from GitHub only ship .env.example (.env is
+        # gitignored) — use it as the final fallback so the CLI works
+        # out of the box; copy it to .env and edit for real usage
+        packaged_example = os.path.join(_PACKAGE_DIR, ".env.example")
+        if os.path.exists(packaged_example):
+            return packaged_example
         return ".env"
     
     def _load_env_file(self):
@@ -102,8 +125,19 @@ class ConfigLoader:
                         
                         self._config[key] = value
     
+    def set_override(self, key: str, value: str):
+        """Set a runtime override (takes precedence over the .env file).
+        
+        Args:
+            key (str): Configuration key
+            value (str): Override value
+        """
+        self._overrides[key] = str(value)
+    
     def get(self, key: str, default: Optional[str] = None) -> str:
         """Get a configuration value by key.
+        
+        Lookup order: CLI overrides -> .env file values -> default.
         
         Args:
             key (str): Configuration key
@@ -112,6 +146,8 @@ class ConfigLoader:
         Returns:
             str: Configuration value
         """
+        if key in self._overrides:
+            return self._overrides[key]
         return self._config.get(key, default)
     
     def get_int(self, key: str, default: int = 0) -> int:
@@ -125,7 +161,7 @@ class ConfigLoader:
             int: Configuration value as integer
         """
         try:
-            return int(self._config.get(key, default))
+            return int(self.get(key, default))
         except (ValueError, TypeError):
             return default
     
@@ -142,10 +178,10 @@ class ConfigLoader:
         if not file_path:
             raise ValueError(f"No file path found for key: {key}")
         
-        # Resolve relative paths against profiles_dir/../.. (backend/)
+        # Resolve relative paths against the .env file's directory
         if not os.path.isabs(file_path):
-            backend_dir = os.path.normpath(os.path.join(self.profiles_dir, "..", ".."))
-            file_path = os.path.normpath(os.path.join(backend_dir, file_path))
+            env_dir = os.path.dirname(os.path.abspath(self.env_file))
+            file_path = os.path.normpath(os.path.join(env_dir, file_path))
         
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"JSON configuration file {file_path} not found")
@@ -239,10 +275,6 @@ class ConfigLoader:
             base_config["subscription_template"] = self.load_json_file("FREE5GC_SUBSCRIPTION_TEMPLATE")
         elif core_network == "open5gs":
             base_config["subscription_template"] = self.load_json_file("OPEN5GS_SUBSCRIPTION_TEMPLATE")
-            msisdn_prefixes_str = self.get("MSISDN_PREFIXES", "133")
-            base_config["msisdn_prefixes"] = [p.strip() for p in msisdn_prefixes_str.split(",") if p.strip()]
-            base_config["msisdn_length"] = self.get_int("MSISDN_LENGTH", 11)
-            base_config["enable_ims"] = self.get("ENABLE_IMS", "false").lower() in ("true", "1", "yes")
         else:
             # For custom or other types, use Free5GC template as default
             base_config["subscription_template"] = self.load_json_file("FREE5GC_SUBSCRIPTION_TEMPLATE")

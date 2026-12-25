@@ -10,7 +10,7 @@ import os
 import time
 
 # Add paths for imports
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
 sys.path.insert(0, '/root/pycrate')
 sys.path.insert(0, '/root/CryptoMobile')
 
@@ -36,7 +36,7 @@ def test_original_integration():
             opc="E8ED289DEBA952E4283B54E88E6183CA",
             apn="internet",
             number_of_ues=1,
-            start_imsi="0000000001",
+            start_imsi="460990000000001",
             log_level="DEBUG"
         )
         gnb.run()

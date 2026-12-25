@@ -13,6 +13,10 @@ import requests
 from tqdm import tqdm
 from loguru import logger
 from coresimrunner.core_network.core_network import CoreNetwork
+# Full-IMSI construction (TS 23.003): derives the MSIN width from the MNC length
+# instead of hardcoding 10 digits. integrated_messages has no dependency back on
+# core_network, so this cross-package import cannot form a cycle.
+from coresimrunner.integration.integrated_messages import imsi_from_index
 
 
 class Free5GC(CoreNetwork):
@@ -71,7 +75,7 @@ class Free5GC(CoreNetwork):
     
     def _provision_one(self, imsi_index: int) -> Tuple[int, bool]:
         """Provision a single subscription (thread-safe). Returns (index, success)."""
-        imsi = f"imsi-{self.plmn_id}{imsi_index:010d}"
+        imsi = f"imsi-{imsi_from_index(self.plmn_id, imsi_index)}"
         subscription_data = self.subscription_template.copy()
         subscription_data["ueId"] = imsi
         subscription_data["plmnID"] = self.plmn_id
@@ -84,13 +88,29 @@ class Free5GC(CoreNetwork):
             resp = requests.post(api_url, headers=headers, data=json.dumps(subscription_data), timeout=30)
             if resp.status_code in (200, 201):
                 return imsi_index, True
-        except Exception:
-            pass
+            # The webconsole rejects re-creating an existing subscriber
+            # (non-2xx on POST); treat "already exists" as success so
+            # provisioning is idempotent across repeated runs. The POST
+            # status is logged so a non-duplicate rejection stays visible
+            # even when the idempotency check succeeds.
+            check = requests.get(api_url, headers=headers, timeout=30)
+            if check.status_code == 200:
+                logger.warning(
+                    f"Free5GC {imsi} already exists (POST HTTP "
+                    f"{resp.status_code}); treating as success"
+                )
+                return imsi_index, True
+            logger.error(
+                f"Free5GC POST {imsi} failed: HTTP {resp.status_code}: "
+                f"{resp.text[:200]}"
+            )
+        except Exception as e:
+            logger.error(f"Free5GC provisioning failed for {imsi}: {e}")
         return imsi_index, False
     
     def _delete_one(self, imsi_index: int) -> Tuple[int, bool]:
         """Delete a single subscription (thread-safe). Returns (index, success)."""
-        imsi = f"imsi-{self.plmn_id}{imsi_index:010d}"
+        imsi = f"imsi-{imsi_from_index(self.plmn_id, imsi_index)}"
         api_url = f"{self.api_base_url}/subscriber/{imsi}/{self.plmn_id}"
         headers = {"Content-Type": "application/json;charset=utf-8", "token": self.access_token}
         try:

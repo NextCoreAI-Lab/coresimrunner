@@ -7,8 +7,8 @@ subscription provisioning and multi-UE concurrent registration/PDU session tests
 
 __version__ = "1.0.0"
 
-from coresimrunner.config_loader import ConfigLoader
-from coresimrunner.ue_test_runner import UETestRunner
+from coresimrunner.runner.config_loader import ConfigLoader
+from coresimrunner.runner.ue_test_runner import UETestRunner
 
 __all__ = [
     "ConfigLoader",

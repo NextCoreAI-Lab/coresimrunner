@@ -6,16 +6,6 @@ Test script to verify UE registration and PDU session functionality
 import sys
 import os
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -41,7 +31,7 @@ def test_basic_functionality():
         ue = IntegratedUE(
             mcc="460",
             mnc="99", 
-            imsi_suffix10="0000000001",
+            imsi="460990000000001",
             ran_ue_ngap_id=1,
             gnb_nr_cell_id=1,
             gnb_address="127.0.0.1",
@@ -79,7 +69,7 @@ def test_full_registration_flow():
             amf_address="127.0.0.1",
             amf_port=38412,
             number_of_ues=1,
-            start_suffix10="0000000001",
+            start_imsi="460990000000001",
             ki="12341234123412341234123412340000",
             opc="71a121bb69baf3c0cc53fb5038a0131f",
             dnn="internet",

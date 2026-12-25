@@ -20,7 +20,9 @@ env/
 *.swo
 
 # Data
-data/
+.diag/
+_testlogs/
+_rollback_quarantine/
 *.log
 *.pcap
 *.pcapng
@@ -28,3 +30,6 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+
+scripts/
+extras/
