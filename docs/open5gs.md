@@ -110,23 +110,7 @@ confirmed against a live 21-container Open5GS 2.8.0 VoLTE deployment.
    docker exec sgwu netstat -ulnp | grep 2152   # must listen on the container IP
    ```
 
-2. **The P-CSCF must have a return route to the UE subnets.** UE IPs
-   come from the SMF pools (`internet`, `ims`); the P-CSCF replies to
-   the UE IP at the IP layer, so the route toward the UPF/SGW-U must
-   exist **inside the P-CSCF container** — the deployment's init
-   scripts add it (`172.28.0.0/16` / `172.29.0.0/16` via the UPF
-   container IP). Without it the REGISTER reaches P-CSCF but the 401
-   response is silently lost:
-
-   ```bash
-   docker exec pcscf ip route | grep 172.29
-   #   expect: 172.29.0.0/16 via <UPF_IP>
-   # missing? re-add inside the container (UPF_IP = upf container IP):
-   docker exec pcscf ip route add 172.28.0.0/16 via <UPF_IP>
-   docker exec pcscf ip route add 172.29.0.0/16 via <UPF_IP>
-   ```
-
-3. **Kamailio images must self-start.** Generic `docker_kamailio` tags
+2. **Kamailio images must self-start.** Generic `docker_kamailio` tags
    (e.g. `v6.1.3`) expect per-component config bind-mounts under `/mnt`
    and stay idle (`sleep infinity`) without them; the `*-embedded`
    tags ship the configs and start Kamailio at boot. Verify each CSCF
@@ -144,7 +128,7 @@ deployment):
 | Symptom | Root cause |
 |---------|-----------|
 | `GTP-U recv: inbound SIP/UDP REGISTER ...` shows our own outgoing packet | SGW-U advertises the host IP while host port 2152 has no SGW-U behind it |
-| REGISTER reaches P-CSCF (tcpdump) but no 401 ever returns | P-CSCF container has no return route to the UE subnet (`docker exec pcscf ip route`) |
+| REGISTER reaches P-CSCF (tcpdump) but no 401 ever returns | P-CSCF container lost its UE-subnet return route; re-add inside pcscf: `ip route add 172.28.0.0/16 via <UPF_IP>` and `172.29.0.0/16 via <UPF_IP>` |
 | ICMP port-unreachable (type 3 code 3) arrives over GTP-U after REGISTER | P-CSCF not listening on 5060 (Kamailio never started) |
 | Attach OK, E-RAB=6 setup seen, but IMS PDN times out with `ims_pdn=False` | The ESM NAS rides inside each E-RAB item of `E-RABSetupRequest` (TS 36.413), not as a top-level IE; handled by the current UE code |
 
