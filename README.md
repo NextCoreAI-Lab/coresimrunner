@@ -51,8 +51,7 @@ git clone https://github.com/NextCoreAI-Lab/5gc-deployments.git
 > `.env` file. For VoNR, set `UPF_ADVERTISE_IP=172.22.0.8` (the `upf`
 > container IP); for VoLTE, set `SGWU_ADVERTISE_IP=172.22.0.6` (the `sgwu`
 > container IP). The advertised address must be reachable from the simulated
-> RAN host. See the [Open5GS GTP-U deployment notes](docs/open5gs.md#vonrvolte-deployment-notes-gtp-u-user-plane).
-
+> RAN host.
 ```bash
 # Open5GS 5G + IMS (VoNR)
 docker compose -f 5gc-deployments/open5gs/vonr-2.8.1-gamma/sa-vonr-deploy-2.8.1-gamma.yaml up -d
