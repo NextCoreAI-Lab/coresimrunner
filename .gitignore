@@ -22,6 +22,7 @@ env/
 # Data
 .diag/
 _testlogs/
+_rollback_quarantine/
 *.log
 *.pcap
 *.pcapng
