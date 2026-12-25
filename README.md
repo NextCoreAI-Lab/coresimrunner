@@ -92,10 +92,13 @@ invocation passes the **complete parameter set** on the command line.
 | `vonr` | Single-UE VoNR session: 5G registration + IMS PDU session + SIP REGISTER, then optionally a voice call (INVITE) and/or an MO SMS — see [docs/sip-registration.md](docs/sip-registration.md) and [docs/sms-over-ims.md](docs/sms-over-ims.md) |
 | `volte` | Single-UE VoLTE session: 4G attach + IMS PDN activation + SIP REGISTER over S1-U, then optionally a call and/or an MO SMS — the SGW-U endpoint is learned from S1AP and the P-CSCF from NAS PCO |
 
-The UE identity is a full 15-digit IMSI given on the command line:
-`--start-imsi` (single UE / first of a range), `--imsi` (explicit list
-for seq-reg/vonr/volte), or `--initial-imsi-index` (fallback, expanded with
-`--plmn`). `--ims-domain` is auto-derived from `--plmn` when omitted.
+The UE identity is a full 15-digit IMSI (`MCC + MNC + MSIN`) given on
+the command line: `--start-imsi` (single UE / first of a range), `--imsi`
+(explicit list for seq-reg/vonr/volte), or `--initial-imsi-index`
+(fallback). Precedence: `--start-imsi` → `--initial-imsi-index`; the
+index is expanded to a full IMSI using `--plmn`, and every value is
+validated as a 15-digit IMSI matching the PLMN. `--ims-domain` is
+auto-derived from `--plmn` when omitted.
 
 Complete, copy-pasteable **full-parameter examples for every mode** live
 in the per-core guides:

@@ -152,21 +152,6 @@ deployment):
 | ICMP port-unreachable (type 3 code 3) arrives over GTP-U after REGISTER | P-CSCF not listening on 5060 (Kamailio never started) |
 | Attach OK, E-RAB=6 setup seen, but IMS PDN times out with `ims_pdn=False` | The ESM NAS rides inside each E-RAB item of `E-RABSetupRequest` (TS 36.413), not as a top-level IE; handled by the current UE code |
 
-## IMSI Selection
-
-The UE identity is a **full 15-digit IMSI** (`MCC + MNC + MSIN`), always
-given on the command line:
-
-| Purpose | Command line |
-|---------|--------------|
-| Starting IMSI (single UE, or first of a range) | `--start-imsi 460090000000001` |
-| Explicit IMSI list (seq-reg / vonr / volte) | `--imsi 460090000000001 460090000000002` |
-| Provisioning index / fallback start IMSI | `--initial-imsi-index 1` |
-
-Precedence for UE tests: `--start-imsi` → `--initial-imsi-index`
-(expanded to a full IMSI using `--plmn`). Every value is validated as a
-15-digit IMSI matching the PLMN.
-
 ## Common Commands
 
 ```bash

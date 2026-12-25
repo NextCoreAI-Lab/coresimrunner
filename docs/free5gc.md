@@ -113,21 +113,6 @@ can reach the P-CSCF and that return traffic to the UE IMS pool is
 routed and not masqueraded; otherwise the SIP 401 never reaches the UE
 (the REGISTER goes out but no answer comes back).
 
-## IMSI Selection
-
-The UE identity is a **full 15-digit IMSI** (`MCC + MNC + MSIN`), always
-given on the command line:
-
-| Purpose | Command line |
-|---------|--------------|
-| Starting IMSI (single UE, or first of a range) | `--start-imsi 460090000000001` |
-| Explicit IMSI list (seq-reg / vonr) | `--imsi 460090000000001 460090000000002` |
-| Provisioning index / fallback start IMSI | `--initial-imsi-index 1` |
-
-Precedence for UE tests: `--start-imsi` → `--initial-imsi-index`
-(expanded to a full IMSI using `--plmn`). Every value is validated as a
-15-digit IMSI matching the PLMN.
-
 ## Common Commands
 
 ```bash
