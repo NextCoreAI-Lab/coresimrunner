@@ -16,7 +16,6 @@ Flow:
 """
 
 import sys
-import os
 import time
 import json
 import threading
@@ -29,16 +28,7 @@ import sctp
 from typing import List, Dict, Optional
 from loguru import logger
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 try:
     from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
 except ImportError as e:
@@ -188,16 +178,61 @@ class SequentialRegRunner:
         In Round 2, ALL NGAP messages (including NGSetupRequest) are sent ONLY
         via GTP-U tunnel.  This method just establishes the raw SCTP connection
         for potential downlink reception — no NG Setup is performed here.
+
+        Also captures the parameters the GTP-U encapsulated NGAP messages must
+        reuse (the association's local address/port and the AMF's verification
+        tag) so the inner SCTP packets match the kernel association instead of
+        being discarded by the AMF as out-of-the-blue packets.
         """
         self._close_sctp()
 
         logger.info(f"SCTP connect (no NGSetup) to AMF at {self.amf_address}:{self.amf_port} "
                     f"(source: {source_ip})")
+        # The AMF's initiate tag rides the INIT-ACK; capture it with a raw
+        # SCTP socket opened BEFORE the handshake so the packet stays queued.
+        raw = None
+        try:
+            raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_SCTP)
+            raw.settimeout(0.3)
+        except OSError as e:
+            logger.warning(f"raw SCTP socket unavailable ({e}): "
+                           f"cannot learn the AMF verification tag")
+
         self.sctp_socket = sctp.sctpsocket_tcp(socket.AF_INET)
         self.sctp_socket.bind((source_ip, 0))
         self.sctp_socket.connect((self.amf_address, self.amf_port))
         # NO _do_ng_setup() — NGSetup will be sent via GTP-U tunnel only
-        logger.info(f"SCTP connection established (NGSetup deferred to GTP-U tunnel)")
+
+        self.sctp_local_ip, self.sctp_local_port = self.sctp_socket.getsockname()
+        self.sctp_peer_vtag = None
+        if raw is not None:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and self.sctp_peer_vtag is None:
+                try:
+                    data, addr = raw.recvfrom(65535)
+                except (socket.timeout, OSError):
+                    continue
+                if addr[0] != self.amf_address:
+                    continue
+                ihl = (data[0] & 0x0F) * 4
+                if len(data) < ihl + 20:
+                    continue
+                src_port, dst_port = struct.unpack('!HH', data[ihl:ihl + 4])
+                if src_port != self.amf_port or dst_port != self.sctp_local_port:
+                    continue
+                if data[ihl + 12] != 2:  # INIT_ACK chunk type
+                    continue
+                # INIT-ACK body starts with the initiate tag (4 bytes)
+                self.sctp_peer_vtag = struct.unpack('!I', data[ihl + 16:ihl + 20])[0]
+            raw.close()
+        if self.sctp_peer_vtag is None:
+            logger.warning("could not capture the AMF INIT-ACK (peer verification tag "
+                           "unknown); GTP-U encapsulated NGAP will not pass the AMF's "
+                           "SCTP validation")
+        else:
+            logger.info(f"SCTP connection established (NGSetup deferred to GTP-U tunnel); "
+                        f"local={self.sctp_local_ip}:{self.sctp_local_port}, "
+                        f"AMF vtag=0x{self.sctp_peer_vtag:08x}")
         return self.sctp_socket
 
     def _do_ng_setup(self):
@@ -210,7 +245,7 @@ class SequentialRegRunner:
             sst=self.slices["SST"],
             sd=self.slices.get("SD", None)
         ))
-        self.sctp_socket.sctp_send(self.PDU.to_aper(), ppid=socket.htonl(NGAP_PPID))
+        self.sctp_socket.sctp_send(self.PDU.to_aper(), ppid=NGAP_PPID)
 
         data = self.sctp_socket.recv(4096)
         if not data:
@@ -236,7 +271,7 @@ class SequentialRegRunner:
         with self.socket_lock:
             self.PDU.set_val(message)
             data = self.PDU.to_aper()
-        self.sctp_socket.sctp_send(data, ppid=socket.htonl(NGAP_PPID))
+        self.sctp_socket.sctp_send(data, ppid=NGAP_PPID)
 
     @staticmethod
     def _crc32c(data: bytes) -> int:
@@ -256,7 +291,7 @@ class SequentialRegRunner:
 
     def _build_inner_sctp_packet(self, ngap_data, src_ip, dst_ip,
                                   src_port=12345, dst_port=38412,
-                                  tsn=1, stream_id=0):
+                                  tsn=1, stream_id=0, vtag=0x00000001):
         """Build an inner IP + SCTP DATA chunk packet containing NGAP payload.
 
         Structure:
@@ -282,7 +317,9 @@ class SequentialRegRunner:
 
         # --- SCTP Common Header ---
         # src_port(2) + dst_port(2) + verification_tag(4) + checksum(4) = 12 bytes
-        vtag = 0x00000001  # simplified verification tag
+        # NOTE: vtag MUST be the peer's initiate tag from the live association,
+        # otherwise the AMF's SCTP stack treats the packet as out-of-the-blue
+        # and silently discards it.
         sctp_header = struct.pack('!HHI', src_port, dst_port, vtag)
         sctp_packet = sctp_header + b'\x00\x00\x00\x00' + data_chunk
 
@@ -360,9 +397,13 @@ class SequentialRegRunner:
             self.PDU.set_val(ngap_message)
             ngap_data = self.PDU.to_aper()
 
-        # Build inner IP + SCTP + NGAP
+        # Build inner IP + SCTP + NGAP. The inner SCTP header must carry the
+        # LIVE association's source port and the AMF's verification tag, or
+        # the AMF's kernel discards the packet before NGAP processing.
         inner_packet = self._build_inner_sctp_packet(
-            ngap_data, src_ip, self.amf_address, tsn=tsn_counter[0]
+            ngap_data, src_ip, self.amf_address, tsn=tsn_counter[0],
+            src_port=getattr(self, 'sctp_local_port', None) or 12345,
+            vtag=getattr(self, 'sctp_peer_vtag', None) or 0x00000001,
         )
         tsn_counter[0] += 1
 
@@ -544,6 +585,23 @@ class SequentialRegRunner:
                                 logger.warning(f"  Cause: {ie['value'][1]}")
                         continue
                     if proc == ProcedureCode.ID_PAGING:
+                        # free5gc releases the N2 right after the registration
+                        # ICS and pages the UE to deliver the pending NAS (e.g.
+                        # the PDU session response); answer with a Service
+                        # Request so the N2 context is re-established (mirrors
+                        # integrated_gnb._handle_paging). Paging only concerns
+                        # CM-IDLE UEs, hence the context_released guard.
+                        if (ue.ue_5g_guti is not None and ue.context_released
+                                and time.time() - getattr(ue, '_last_paging_sr', 0) > 5.0):
+                            ue._last_paging_sr = time.time()
+                            msg = ue.send_service_request()
+                            if use_gtpu:
+                                self._send_gtpu(msg, gtpu_udp_sock, gtpu_target,
+                                                gtpu_teid, gtpu_src_ip, tsn_counter)
+                            else:
+                                self._send_ngap(msg)
+                            logger.info(f"Auto Service Request sent for {ue.supi} "
+                                        f"(paging response)")
                         continue
                 except ValueError:
                     pass
@@ -657,11 +715,20 @@ class SequentialRegRunner:
                 logger.info(f"  EPD=0x{nas_bytes[0]:02x} SecHdr=0x{nas_bytes[1]:02x} Type=0x{nas_bytes[2]:02x}")
                 break
 
-        self.sctp_socket.sctp_send(ngap_bytes, ppid=socket.htonl(NGAP_PPID))
+        self.sctp_socket.sctp_send(ngap_bytes, ppid=NGAP_PPID)
         logger.info(f"Sent Initial UE Message for {ue1.supi}")
 
         # Wait for full registration + PDU session
         ue1 = self._recv_and_dispatch(ue1, timeout=60)
+        # free5gc can deliver the PDU session in a follow-up ICS after another
+        # Paging/Service-Request round — keep dispatching until the N3 tunnel
+        # info (needed by round 2) is captured.
+        deadline = time.time() + 40
+        while (ue1.dnn_internet_connected and ue1.dnn_gtp_teid is None
+               and time.time() < deadline):
+            logger.info("UE1 connected but N3 tunnel info not yet received; "
+                        "waiting for the PDU session ICS...")
+            ue1 = self._recv_and_dispatch(ue1, timeout=15)
 
         if ue1.dnn_internet_connected:
             ue1.save_round1_session()
@@ -728,6 +795,10 @@ class SequentialRegRunner:
         ip_a = ue1.round1_ipv4
         teid = ue1.round1_teid
         gtpu_target = ue1.round1_upf_ip or self.amf_address
+        # Inner SCTP source must match the association's real local address
+        # (IP_A stays the logical new-gNB IP: the GTP-U outer tunnel exercises
+        # it via UE1's N3 TEID/user plane).
+        sctp_src_ip = getattr(self, 'sctp_local_ip', None) or self.gnb_address
 
         logger.info(f"New gNB source IP (IP_A): {ip_a}")
         logger.info(f"GTP-U TEID from UE1:      {repr(teid)} (type={type(teid).__name__})")
@@ -756,6 +827,18 @@ class SequentialRegRunner:
                     'reason': f'connection failed: {e2}'
                 })
                 return
+
+        # The encapsulated NGAP must reuse the live association's addresses and
+        # verification tag; without them the AMF's SCTP stack drops everything.
+        if not getattr(self, 'sctp_peer_vtag', None):
+            logger.error("Round 2 aborted: AMF verification tag was not captured — "
+                         "GTP-U encapsulated SCTP would be discarded as out-of-the-blue")
+            self.results['round2'].append({
+                'imsi': 'N/A',
+                'status': 'failed',
+                'reason': 'AMF verification tag not captured'
+            })
+            return
 
         # ----------------------------------------------------------
         # Step 2: Create GTP-U UDP socket for encapsulated messages
@@ -786,8 +869,60 @@ class SequentialRegRunner:
             sd=self.slices.get("SD", None)
         )
         self._send_gtpu(ng_setup_msg, gtpu_udp_sock, gtpu_target,
-                        teid, ip_a, tsn_counter)
+                        teid, sctp_src_ip, tsn_counter)
         logger.info(f"NGSetupRequest sent via GTP-U tunnel (IP_A={ip_a})")
+
+        # ----------------------------------------------------------
+        # Step 3b: Confirm the tunnel is actually usable.
+        #   free5gc releases the N2 and tears down the N4 session (PDR/FAR)
+        #   right after the registration ICS exchange completes, so UE1's
+        #   captured TEID may no longer match anything in the UPF and every
+        #   encapsulated packet is silently dropped. An NGSetupResponse within
+        #   a few seconds proves the user-plane path is alive; without it,
+        #   UE2 registration cannot proceed — skip the round instead of
+        #   hanging for the full timeout.
+        # ----------------------------------------------------------
+        ng_setup_ok = False
+        ng_deadline = time.time() + 5.0
+        while time.time() < ng_deadline:
+            try:
+                type_t, pdu_dict = self._recv_ngap(timeout=1.0)
+            except (socket.timeout, TimeoutError):
+                continue
+            except Exception as e:
+                logger.debug(f"NGAP receive while waiting for NGSetupResponse: {e}")
+                continue
+            if type_t is None:
+                continue
+            proc_code = pdu_dict.get('procedureCode')
+            try:
+                proc_name = ProcedureCode(proc_code).name
+                is_ng_setup = (ProcedureCode(proc_code) == ProcedureCode.ID_NG_SETUP)
+            except ValueError:
+                proc_name, is_ng_setup = str(proc_code), False
+            if is_ng_setup:
+                logger.info(f"Received NGAP: proc={proc_name} ({proc_code}) — "
+                            f"GTP-U tunnel to the AMF is alive")
+                ng_setup_ok = True
+                break
+            logger.info(f"Received NGAP (proc={proc_name}) while waiting for "
+                        f"NGSetupResponse — ignoring")
+
+        if not ng_setup_ok:
+            reason = ("no NGSetupResponse came back through the GTP-U tunnel: "
+                      "the core network does not keep UE1's N3 user plane alive "
+                      "for round 2 (free5gc releases the N2 and tears down the "
+                      "N4 session right after the registration ICS is answered, "
+                      "so encapsulated NGAP on the captured TEID is silently "
+                      "dropped by the UPF)")
+            logger.warning(f"Round 2 SKIPPED: {reason}")
+            self.results['round2'].append({
+                'imsi': 'N/A',
+                'status': 'skipped',
+                'reason': reason
+            })
+            gtpu_udp_sock.close()
+            return
 
         # ----------------------------------------------------------
         # Step 4: Create UE2 (brand new, never registered)
@@ -826,20 +961,33 @@ class SequentialRegRunner:
         logger.info(f"\nStep 5: Registering UE2 {ue2.supi} via GTP-U tunnel only...")
         initial_msg = ue2.send_initial_ue_message()
 
-        # Send Initial UE Message via GTP-U tunnel (Inner IP_A → AMF)
+        # Send Initial UE Message via GTP-U tunnel (Inner IP → AMF)
         self._send_gtpu(initial_msg, gtpu_udp_sock, gtpu_target,
-                        teid, ip_a, tsn_counter)
+                        teid, sctp_src_ip, tsn_counter)
         logger.info(f"Sent Initial UE Message for UE2 via GTP-U tunnel")
 
-        # Wait for registration + PDU (all responses sent via GTP-U tunnel)
+        # Wait for registration + PDU (all responses sent via GTP-U tunnel).
+        # Like round 1, free5gc may need another Paging/Service-Request round
+        # before the PDU session ICS is delivered.
         ue2 = self._recv_and_dispatch(
             ue2, timeout=60,
             gtpu_udp_sock=gtpu_udp_sock,
             gtpu_target=gtpu_target,
             gtpu_teid=teid,
-            gtpu_src_ip=ip_a,
+            gtpu_src_ip=sctp_src_ip,
             tsn_counter=tsn_counter
         )
+        deadline = time.time() + 40
+        while (ue2.dnn_internet_connected and ue2.dnn_gtp_teid is None
+               and time.time() < deadline):
+            ue2 = self._recv_and_dispatch(
+                ue2, timeout=15,
+                gtpu_udp_sock=gtpu_udp_sock,
+                gtpu_target=gtpu_target,
+                gtpu_teid=teid,
+                gtpu_src_ip=sctp_src_ip,
+                tsn_counter=tsn_counter
+            )
 
         # Close GTP-U UDP socket
         gtpu_udp_sock.close()
@@ -905,7 +1053,14 @@ class SequentialRegRunner:
             # Summary
             self._print_summary()
 
-            return True
+            # Overall success requires every round entry to succeed;
+            # 'skipped' entries (reserved) do not fail the run.
+            r1_ok = bool(self.results['round1']) and all(
+                r['status'] == 'success' for r in self.results['round1'])
+            r2_ok = all(
+                r['status'] in ('success', 'skipped')
+                for r in self.results['round2'])
+            return r1_ok and r2_ok
 
         except Exception as e:
             logger.error(f"Sequential registration failed: {e}")

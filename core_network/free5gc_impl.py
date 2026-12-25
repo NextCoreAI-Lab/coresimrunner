@@ -88,8 +88,24 @@ class Free5GC(CoreNetwork):
             resp = requests.post(api_url, headers=headers, data=json.dumps(subscription_data), timeout=30)
             if resp.status_code in (200, 201):
                 return imsi_index, True
-        except Exception:
-            pass
+            # The webconsole rejects re-creating an existing subscriber
+            # (non-2xx on POST); treat "already exists" as success so
+            # provisioning is idempotent across repeated runs. The POST
+            # status is logged so a non-duplicate rejection stays visible
+            # even when the idempotency check succeeds.
+            check = requests.get(api_url, headers=headers, timeout=30)
+            if check.status_code == 200:
+                logger.warning(
+                    f"Free5GC {imsi} already exists (POST HTTP "
+                    f"{resp.status_code}); treating as success"
+                )
+                return imsi_index, True
+            logger.error(
+                f"Free5GC POST {imsi} failed: HTTP {resp.status_code}: "
+                f"{resp.text[:200]}"
+            )
+        except Exception as e:
+            logger.error(f"Free5GC provisioning failed for {imsi}: {e}")
         return imsi_index, False
     
     def _delete_one(self, imsi_index: int) -> Tuple[int, bool]:

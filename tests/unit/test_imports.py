@@ -8,15 +8,15 @@ failure names the module that could not be loaded.
 The previous version of this file did all of its work at module level and called
 sys.exit(1) on the first failure. pytest imports test modules during collection,
 so the SystemExit escaped into the collector and aborted the whole session with
-"INTERNALERROR" - taking every other test in extras/tests/ down with it, and
-reporting a path under a non-existent tests/ directory because extras/ has no
-__init__.py. The checks now live in test methods, where a failure is an
+"INTERNALERROR" - taking every other test in the suite down with it, and
+reporting paths under a directory that did not exist. The checks now live
+in test methods, where a failure is an
 assertion naming the module rather than a process exit, and all of them run
 instead of stopping at the first.
 
 Usage:
-    python3 -m pytest extras/tests/test_imports.py -q
-    python3 extras/tests/test_imports.py
+    python3 -m pytest tests/unit/test_imports.py -q
+    python3 tests/unit/test_imports.py
 """
 
 import importlib
@@ -25,8 +25,8 @@ import sys
 import unittest
 
 # Every path here is derived from __file__ rather than from the working
-# directory. pytest inserts the first ancestor directory that lacks an
-# __init__.py - for this file that is extras/, never the repository root - so
+# directory. Both tests/ and tests/unit/ ship an __init__.py, so pytest
+# inserts no ancestor of this file on sys.path - only the rootdir logic of
 # relying on the cwd only appears to work when pytest is invoked as
 # `python3 -m pytest`, which happens to put the cwd on sys.path as well.
 #
@@ -46,13 +46,8 @@ for _p in (_HERE, _INTEGRATION, _REPO_ROOT, os.path.dirname(_REPO_ROOT)):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
-# pycrate and CryptoMobile are vendored outside the repository. CryptoMobile is
-# not on PyPI, so a checkout that has not installed it still needs this.
-WORKSPACE_ROOT = os.environ.get("CORESIM_WORKSPACE_ROOT", "/root")
-for _vendored in ("pycrate", "CryptoMobile"):
-    _p = os.path.join(WORKSPACE_ROOT, _vendored)
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+# pycrate and CryptoMobile are installed via pip (PyPI / git+https://, see
+# requirements.txt), so they resolve from site-packages; no vendored paths.
 
 
 def import_from(module_name, *symbols):
@@ -86,7 +81,7 @@ class BootstrapTest(unittest.TestCase):
     def test_both_import_styles_resolve(self):
         """`integrated_messages` and `integration.integrated_messages` both load.
 
-        extras/tests/ mixes the two styles - test_basic_ue.py uses the bare
+        tests/unit/ mixes the two styles - test_basic_ue.py uses the bare
         name, test_ue_functionality.py the qualified one - so the bootstrap has
         to support both rather than pick a side.
 
@@ -105,7 +100,7 @@ class BootstrapTest(unittest.TestCase):
         # Compared after normalisation. Sibling modules in this directory
         # insert their own repo-root path with os.path.join(.., "..", "..")
         # and no abspath, so depending on what ran first the same file can be
-        # reported as .../integration/x.py or .../extras/tests/../../
+        # reported as .../integration/x.py or .../tests/unit/../../
         # integration/x.py. That is one file reached by two spellings, not the
         # shadowing this check is looking for.
         self.assertEqual(os.path.abspath(flat.__file__),

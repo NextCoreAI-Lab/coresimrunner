@@ -9,7 +9,6 @@ the sender thread to transmit.
 """
 
 import sys
-import os
 import socket
 import struct
 import threading
@@ -22,16 +21,7 @@ from loguru import logger
 # S1AP requires SCTP PPID = 18 per 3GPP TS 36.412
 S1AP_PPID = 18
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
+# Third-party deps (pycrate, CryptoMobile) come from pip, see requirements.txt.
 try:
     from pycrate_asn1dir import S1AP
     from pycrate_asn1rt.utils import *
@@ -73,6 +63,8 @@ class Integrated4GGNB:
                  ki: str = "12341234123412341234123412340000",
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
                  apn: str = "internet",
+                 enable_ims: bool = False,
+                 ims_apn: str = "ims",
                  number_of_ues: int = 1,
                  start_imsi: Optional[str] = None,
                  imeisv: str = "4370816125816151",
@@ -95,6 +87,8 @@ class Integrated4GGNB:
         self.ki = ki
         self.opc = opc
         self.apn = apn
+        self.enable_ims = enable_ims
+        self.ims_apn = ims_apn
         self.number_of_ues = number_of_ues
         self.start_imsi = start_imsi
         self.imeisv = imeisv
@@ -192,7 +186,7 @@ class Integrated4GGNB:
 
             self.PDU.set_val(pdu_value)
             msg = self.PDU.to_aper()
-            self.sctp_socket.sctp_send(msg, ppid=socket.htonl(S1AP_PPID))
+            self.sctp_socket.sctp_send(msg, ppid=S1AP_PPID)
             logger.info(f"S1 Setup Request sent from {self.enb_name}")
 
             # Receive S1 Setup Response
@@ -256,6 +250,8 @@ class Integrated4GGNB:
                 ki=self.ki,
                 opc=self.opc,
                 apn=self.apn,
+                enable_ims=self.enable_ims,
+                ims_apn=self.ims_apn,
                 tac=self.tac,
                 plmn=self.plmn,
                 imeisv=current_imeisv,
@@ -425,7 +421,7 @@ class Integrated4GGNB:
                 encoded = PDU.to_aper()
                 logger.debug(f"Sender: sending PDU procedure={message[1].get('value', ('?',))[0]}, {len(encoded)} bytes")
                 with self.socket_lock:
-                    self.sctp_socket.sctp_send(encoded, ppid=socket.htonl(S1AP_PPID))
+                    self.sctp_socket.sctp_send(encoded, ppid=S1AP_PPID)
             except queue.Empty:
                 continue
             except Exception as e:

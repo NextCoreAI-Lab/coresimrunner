@@ -206,12 +206,37 @@ class PyHSSClient:
                     f"PyHSS created AuC for IMSI {imsi} -> auc_id={auc_id}"
                 )
                 return auc_id
+            if resp.status_code == 400 and "uplicate" in resp.text:
+                # Re-provisioning an existing IMSI: the AuC row already
+                # exists (MySQL duplicate key). Reuse it so the rest of
+                # the IMS provisioning chain is not aborted.
+                existing = self._find_auc_id(imsi)
+                if existing is not None:
+                    logger.info(
+                        f"PyHSS AuC for IMSI {imsi} already exists "
+                        f"-> auc_id={existing}"
+                    )
+                    return existing
             logger.error(
                 f"PyHSS PUT /auc/ ({imsi}) failed: "
                 f"HTTP {resp.status_code} {resp.text[:200]}"
             )
         except requests.exceptions.RequestException as e:
             logger.error(f"PyHSS PUT /auc/ ({imsi}) error: {e}")
+        return None
+
+    def _find_auc_id(self, imsi: str):
+        """Locate an existing AuC entry by IMSI; returns its id or None."""
+        try:
+            resp = requests.get(f"{self.base_url}/auc/", timeout=30)
+            if resp.status_code == 200:
+                entries = resp.json()
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if entry.get("imsi") == imsi:
+                            return entry.get("auc_id")
+        except (requests.exceptions.RequestException, ValueError) as e:
+            logger.debug(f"PyHSS AuC lookup for {imsi} failed: {e}")
         return None
 
     # ------------------------------------------------------------------
@@ -259,6 +284,13 @@ class PyHSSClient:
             if resp.status_code in (200, 201):
                 logger.info(f"PyHSS created subscriber for IMSI {imsi}")
                 return True
+            if resp.status_code == 400 and "uplicate" in resp.text:
+                # MySQL duplicate-key rejection: the subscriber row
+                # already exists from a previous provisioning run.
+                logger.info(
+                    f"PyHSS subscriber for IMSI {imsi} already exists; reusing"
+                )
+                return True
             logger.error(
                 f"PyHSS PUT /subscriber/ ({imsi}) failed: "
                 f"HTTP {resp.status_code} {resp.text[:200]}"
@@ -302,6 +334,14 @@ class PyHSSClient:
             if resp.status_code in (200, 201):
                 logger.info(
                     f"PyHSS created IMS subscriber for IMSI {imsi}"
+                )
+                return True
+            if resp.status_code == 400 and "uplicate" in resp.text:
+                # MySQL duplicate-key rejection: the IMS subscriber row
+                # already exists from a previous provisioning run.
+                logger.info(
+                    f"PyHSS IMS subscriber for IMSI {imsi} already exists; "
+                    "reusing"
                 )
                 return True
             logger.error(

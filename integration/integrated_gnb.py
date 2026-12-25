@@ -7,18 +7,6 @@ enabling concurrent multi-UE registration and PDU session establishment testing.
 """
 
 import sys
-import os
-
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
-
 import time
 import queue
 import threading
@@ -243,7 +231,7 @@ class IntegratedGNB:
                 sst=self.slices["SST"], 
                 sd=self.slices.get("SD", None)
             ))
-            self.sctp_socket.sctp_send(self.PDU.to_aper(), ppid=socket.htonl(60))
+            self.sctp_socket.sctp_send(self.PDU.to_aper(), ppid=NGAP_PPID)
             
             # Receive NG Setup Response
             data = self.sctp_socket.recv(4096)
@@ -279,7 +267,7 @@ class IntegratedGNB:
             with self.socket_lock:
                 self.PDU.set_val(message)
                 data = self.PDU.to_aper()
-            self.sctp_socket.sctp_send(data, ppid=socket.htonl(60))
+            self.sctp_socket.sctp_send(data, ppid=NGAP_PPID)
         except Exception as e:
             import traceback
             logger.error(f"Failed to send message: {e}")
@@ -317,8 +305,9 @@ class IntegratedGNB:
                     proc = ProcedureCode(procedure_code)
                     if proc == ProcedureCode.ID_ERROR_INDICATION:
                         continue
-                    if proc == ProcedureCode.ID_PAGING:
+                    if proc in (ProcedureCode.ID_PAGING, ProcedureCode.ID_PAGING_33):
                         # Handle Paging: extract 5G-S-TMSI and match to a UE
+                        logger.info(f"Paging received from AMF (procedureCode={procedure_code})")
                         self._handle_paging(pdu_dict)
                         continue
                 except ValueError:
@@ -379,6 +368,8 @@ class IntegratedGNB:
                     
         except Exception as e:
             logger.error(f"Error handling message for UE {idx}: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
 
     def _extract_ran_ue_ngap_id_from_ies(self, protocol_ies):
         """Extract RAN UE NGAP ID from decoded NGAP protocol IEs.
@@ -417,34 +408,75 @@ class IntegratedGNB:
             for ie in protocol_ies:
                 if ie['value'][0] == 'UEPagingIdentity':
                     identity = ie['value'][1]
-                    # fiveG-S-TMSI is a BIT STRING (48 bits):
-                    # AMF Set ID (10 bits) + AMF Pointer (6 bits) + 5G-TMSI (32 bits)
-                    tmsi_bitstring = identity.get('fiveG-S-TMSI')
+                    # Normalize: CHOICE decode gives ('fiveG-S-TMSI', <FiveG-S-TMSI SEQ dict>);
+                    # plain decode may give the SEQ dict or a 48-bit BIT STRING directly.
+                    inner = identity
+                    if isinstance(identity, tuple) and len(identity) >= 2:
+                        inner = identity[1] if identity[0] == 'fiveG-S-TMSI' else None
+                    tmsi_bitstring = inner
+                    if isinstance(inner, dict):
+                        # FiveG-S-TMSI SEQ: {'aMFSetID': (val, nbits),
+                        # 'aMFPointer': (val, nbits), 'fiveG-TMSI': 4-byte bytes}
+                        tmsi_bitstring = (inner.get('fiveG-TMSI')
+                                          or inner.get('fiveG-S-TMSI'))
+                    if tmsi_bitstring is None:
+                        logger.warning(f"UEPagingIdentity structure: {repr(identity)[:300]}")
                     if tmsi_bitstring is not None:
                         bits = tmsi_bitstring.get_val() if hasattr(tmsi_bitstring, 'get_val') else tmsi_bitstring
                         if isinstance(bits, (bytes, bytearray)):
+                            if len(bits) == 4:
+                                # plain 32-bit 5G-TMSI value
+                                paging_tmsi = int.from_bytes(bits, 'big')
                             # 6 bytes = 48 bits; TMSI is last 4 bytes
-                            if len(bits) >= 6:
+                            elif len(bits) >= 6:
                                 paging_tmsi = int.from_bytes(bits[2:6], 'big')
                         elif isinstance(bits, str):
                             # bit string representation
                             if len(bits) >= 48:
                                 paging_tmsi = int(bits[16:48], 2)
+                        elif isinstance(bits, int):
+                            # pycrate BIT STRING numeric form: 48-bit value,
+                            # low 32 bits = 5G-TMSI
+                            paging_tmsi = bits & 0xFFFFFFFF
+                        else:
+                            logger.warning(
+                                f"5G-S-TMSI val: type={type(bits).__name__} {repr(bits)[:120]}")
                     break
             
             if paging_tmsi is None:
-                logger.debug("Paging received but could not extract 5G-S-TMSI")
+                logger.warning("Paging received but could not extract 5G-S-TMSI")
                 return
             
             # Match to a UE by TMSI
             with self.ue_lock:
                 for ue in self.ues:
-                    if ue.ue_5g_guti and ue.ue_5g_guti.tmsi == paging_tmsi:
+                    if not ue.ue_5g_guti:
+                        continue
+                    ue_tmsi = ue.ue_5g_guti.tmsi
+                    ue_tmsi = (ue_tmsi.get_val()
+                               if hasattr(ue_tmsi, 'get_val') else int(ue_tmsi))
+                    if ue_tmsi == paging_tmsi:
                         ue.paging_received = True
                         logger.info(f"Paging matched to UE {ue.supi} (TMSI=0x{paging_tmsi:08x})")
+                        # free5gc AMF releases the N2 after initial registration
+                        # (no active PDU session) and pages the UE once the SMF
+                        # delivers a PDU session response; answer automatically
+                        # with Service Request so the pending PDU session can be
+                        # established (Open5GS keeps the N2 and never pages here).
+                        # The release handler resets `registered`, so a Paging
+                        # landing right after UEContextReleaseCommand must still
+                        # trigger the Service Request (context_released=True);
+                        # throttle to at most one SR per Paging repeat interval.
+                        if (ue.ue_5g_guti is not None
+                                and not ue.dnn_internet_connected
+                                and (ue.registered or ue.context_released)
+                                and time.time() - getattr(ue, '_last_paging_sr', 0) > 5.0):
+                            ue._last_paging_sr = time.time()
+                            self.message_queue.put(ue.send_service_request())
+                            logger.info(f"Auto Service Request sent for UE {ue.supi} (paging response)")
                         return
             
-            logger.debug(f"Paging received for TMSI=0x{paging_tmsi:08x} but no matching UE found")
+            logger.warning(f"Paging received for TMSI=0x{paging_tmsi:08x} but no matching UE found")
             
         except Exception as e:
             logger.warning(f"Error handling Paging message: {e}")

@@ -32,6 +32,7 @@ from coresimrunner.integration.integrated_messages import (
 )
 from coresimrunner.runner.sequential_reg_runner import SequentialRegRunner
 from coresimrunner.ims.vonr_session import VoNRSessionRunner
+from coresimrunner.ims.volte_session import VoLTESessionRunner
 
 
 def provision_subscriptions(count: int, core_network_type: str, delete: bool = False, delete_all: bool = False, config_loader: ConfigLoader = None):
@@ -79,6 +80,31 @@ def provision_subscriptions(count: int, core_network_type: str, delete: bool = F
         return False
 
 
+def _parse_slices(config_loader):
+    """Parse the SLICES JSON value (CLI --slices override or .env).
+
+    SD is a hex string in the config (e.g. "010203") and is normalized
+    to its integer value; malformed entries fall back to an SST-only
+    slice so a bad config line cannot abort the run with a traceback.
+    """
+    import json
+    slices_config = config_loader.get("SLICES", '{"SST": 1}')
+    try:
+        slices = json.loads(slices_config.replace("'", '"'))
+    except Exception:
+        logger.warning(
+            f"Invalid SLICES value {slices_config!r}; using SST-only slice")
+        slices = {"SST": 1}
+    if "SD" in slices and isinstance(slices["SD"], str):
+        try:
+            slices["SD"] = int(slices["SD"], 16)
+        except ValueError:
+            logger.warning(
+                f"Invalid SD {slices['SD']!r}; dropping SD from slice")
+            slices["SD"] = None
+    return slices
+
+
 def _resolve_start_imsi(args, config_loader, plmn):
     """Resolve the starting full IMSI (15 digits) used for UE testing.
 
@@ -119,7 +145,10 @@ def run_5g_test(args, config_loader):
         log_level = args.log_level or config_loader.get("LOG_LEVEL", "INFO")
         count = args.count if args.count is not None else config_loader.get_int("DEFAULT_SUBSCRIPTION_COUNT", 2)
         action = args.action if hasattr(args, 'action') and args.action != 'register' else None
-        
+
+        # Slice config: CLI --slices overrides the .env SLICES value
+        slices = _parse_slices(config_loader)
+
         runner = UETestRunner(
             mcc=mcc,
             mnc=mnc,
@@ -132,6 +161,7 @@ def run_5g_test(args, config_loader):
             dnn=dnn,
             tac=tac,
             gnb_nr_cell_id=gnb_nr_cell_id,
+            slices=slices,
             log_level=log_level
         )
         
@@ -192,14 +222,7 @@ def run_seq_reg(args, config_loader):
             imsi_list = [build_imsi(plmn, str(start_msin + i)) for i in range(count)]
 
         # Slice config
-        slices_config = config_loader.get("SLICES", '{"SST": 1}')
-        try:
-            import json
-            slices = json.loads(slices_config.replace("'", '"'))
-        except Exception:
-            slices = {"SST": 1}
-        if "SD" in slices and isinstance(slices["SD"], str):
-            slices["SD"] = int(slices["SD"], 16)
+        slices = _parse_slices(config_loader)
 
         gtpu_port = args.gtpu_port if hasattr(args, 'gtpu_port') and args.gtpu_port else config_loader.get_int("GTPU_PORT", 2152)
 
@@ -270,17 +293,10 @@ def run_vonr(args, config_loader):
             imsi = _resolve_start_imsi(args, config_loader, plmn)
 
         # Slice config
-        slices_config = config_loader.get("SLICES", '{"SST": 1}')
-        try:
-            import json
-            slices = json.loads(slices_config.replace("'", '"'))
-        except Exception:
-            slices = {"SST": 1}
-        if "SD" in slices and isinstance(slices["SD"], str):
-            slices["SD"] = int(slices["SD"], 16)
+        slices = _parse_slices(config_loader)
 
-        # VoNR-specific parameters (from CLI or docker_open5gs .env defaults)
-        upf_ip = args.upf_ip or config_loader.get("UPF_IP", "172.22.0.8")
+        # VoNR parameters. The UPF address is never configured here: it is
+        # taken from the IMS PDU session's NGAP Setup Request transfer IE.
         pcscf_ip = args.pcscf_ip or config_loader.get("PCSCF_IP", "172.22.0.21")
         pcscf_port = args.pcscf_port or config_loader.get_int("PCSCF_PORT", 5060)
         ims_domain = args.ims_domain or None  # auto-derive from PLMN
@@ -300,7 +316,7 @@ def run_vonr(args, config_loader):
         print(f"  IMSI:       {imsi}")
         print(f"  gNB:        {gnb_address}")
         print(f"  AMF:        {amf_address}")
-        print(f"  UPF:        {upf_ip}")
+        print(f"  UPF:        learned from NGAP")
         print(f"  P-CSCF:     {pcscf_ip}:{pcscf_port}")
         print(f"  Caller:     {caller_phone}")
         print(f"  Callee:     {callee_phone}")
@@ -319,7 +335,6 @@ def run_vonr(args, config_loader):
             opc=opc,
             gnb_address=gnb_address,
             amf_address=amf_address,
-            upf_ip=upf_ip,
             pcscf_ip=pcscf_ip,
             pcscf_port=pcscf_port,
             ims_domain=ims_domain,
@@ -337,6 +352,108 @@ def run_vonr(args, config_loader):
 
     except Exception as e:
         print(f"Error running VoNR session: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+def run_volte(args, config_loader):
+    """Run VoLTE: 4G attach + IMS PDN + SIP REGISTER and optional call/SMS."""
+    try:
+        plmn = args.plmn or config_loader.get_plmn()
+        mcc = plmn[:3]
+        mnc = plmn[3:]
+        ki = args.ki or config_loader.get("PERMANENT_KEY", "12341234123412341234123412340000")
+        opc = args.opc or config_loader.get("OPC_VALUE", "71a121bb69baf3c0cc53fb5038a0131f")
+        enb_address = args.enb_address or config_loader.get("ENB_ADDRESS", "192.168.55.9")
+        mme_address = args.core_address or config_loader.get_core_address()
+        mme_port = args.mme_port if args.mme_port is not None else config_loader.get_int("MME_PORT", 36412)
+        # Accept "ip:port" in --core-address as a convenience; the explicit
+        # --mme-port still wins when provided.
+        if mme_address and ":" in mme_address:
+            host, _, port_str = mme_address.rpartition(":")
+            if host and port_str.isdigit():
+                mme_address = host
+                if args.mme_port is None:
+                    mme_port = int(port_str)
+        enb_id = args.enb_id if args.enb_id is not None else config_loader.get_int("ENB_ID", 1)
+        enb_cell_id = args.enb_cell_id if args.enb_cell_id is not None else config_loader.get_int("ENB_CELL_ID", 1000000)
+        tac = args.tac or config_loader.get("TAC", "0001")
+        apn = args.apn or config_loader.get("APN", "internet")
+        ims_apn = args.ims_apn or config_loader.get("IMS_APN", "ims")
+        imeisv = args.imeisv or config_loader.get("IMEISV", "4370816125816151")
+        attach_type = args.attach_type
+        pdp_type = args.pdp_type
+        log_level = args.log_level or config_loader.get("LOG_LEVEL", "INFO")
+
+        if hasattr(args, 'imsi') and args.imsi:
+            imsi = validate_imsi(args.imsi[0], plmn)
+        else:
+            imsi = _resolve_start_imsi(args, config_loader, plmn)
+
+        # The SGW-U endpoint is learned from S1AP. P-CSCF is learned from NAS
+        # PCO; only an explicitly supplied --pcscf-ip overrides that value.
+        pcscf_ip = args.pcscf_ip
+        pcscf_port = args.pcscf_port or config_loader.get_int("PCSCF_PORT", 5060)
+        ims_domain = args.ims_domain or None
+        caller_phone = args.caller_phone or config_loader.get("CALLER_PHONE", "13012345679")
+        callee_phone = args.callee_phone or config_loader.get("CALLEE_PHONE", "13012345678")
+        skip_call = args.skip_call
+        smsc_number = args.smsc or config_loader.get("SMSC_ADDR", "")
+        sms_text = args.sms_text or config_loader.get("SMS_TEXT")
+        sms_dest = args.sms_dest or config_loader.get("SMS_DEST")
+
+        print(f"\n{'='*70}")
+        print(f"  VoLTE IMS Session Establishment")
+        print(f"{'='*70}")
+        print(f"  PLMN:       {plmn} (MCC={mcc}, MNC={mnc})")
+        print(f"  IMSI:       {imsi}")
+        print(f"  eNB:        {enb_address}")
+        print(f"  MME:        {mme_address}:{mme_port}")
+        print(f"  SGW-U:      learned from S1AP")
+        print(f"  P-CSCF:     {pcscf_ip or 'learned from NAS PCO'}:{pcscf_port}")
+        print(f"  APN:        {apn}")
+        print(f"  IMS APN:    {ims_apn}")
+        print(f"  Caller:     {caller_phone}")
+        print(f"  Callee:     {callee_phone}")
+        print(f"  Skip Call:  {skip_call}")
+        if sms_text is not None:
+            print(f"  SMSC:       {smsc_number or '(unset)'}")
+            print(f"  SMS Text:   {sms_text!r}")
+            print(f"  SMS Dest:   {sms_dest or callee_phone}")
+        print(f"{'='*70}\n")
+
+        runner = VoLTESessionRunner(
+            mcc=mcc,
+            mnc=mnc,
+            imsi=imsi,
+            ki=ki,
+            opc=opc,
+            enb_address=enb_address,
+            mme_address=mme_address,
+            mme_port=mme_port,
+            enb_id=enb_id,
+            enb_cell_id=enb_cell_id,
+            pcscf_ip=pcscf_ip,
+            pcscf_port=pcscf_port,
+            ims_domain=ims_domain,
+            caller_phone=caller_phone,
+            callee_phone=callee_phone,
+            smsc_number=smsc_number,
+            tac=tac,
+            apn=apn,
+            ims_apn=ims_apn,
+            imeisv=imeisv,
+            attach_type=attach_type,
+            pdp_type=pdp_type,
+            log_level=log_level,
+        )
+        return runner.run(skip_call=skip_call,
+                          sms_text=sms_text,
+                          sms_dest=sms_dest)
+
+    except Exception as e:
+        print(f"Error running VoLTE session: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -368,6 +485,9 @@ def run_4g_test(args, config_loader):
         imeisv = config_loader.get("IMEISV", "4370816125816151")
         log_level = args.log_level or config_loader.get("LOG_LEVEL", "INFO")
         count = args.count if args.count is not None else config_loader.get_int("DEFAULT_SUBSCRIPTION_COUNT", 2)
+        # Optional IMS second PDN: attach to the default APN first, then
+        # request the IMS APN (P-CSCF discovery) once the UE is registered.
+        enable_ims = config_loader.get("ENABLE_IMS", "false").lower() == "true"
         
         runner = Integrated4GGNB(
             mcc=mcc,
@@ -387,7 +507,8 @@ def run_4g_test(args, config_loader):
             number_of_ues=count,
             start_imsi=start_imsi,
             log_level=log_level,
-            config_loader=config_loader
+            config_loader=config_loader,
+            enable_ims=enable_ims,
         )
         
         print(f"\n{'='*60}")
@@ -400,6 +521,7 @@ def run_4g_test(args, config_loader):
         print(f"PLMN: {plmn}")
         print(f"Starting IMSI: {start_imsi}")
         print(f"APN: {apn}")
+        print(f"IMS second PDN: {'enabled' if enable_ims else 'disabled'}")
         print(f"TAC: {tac}")
         print(f"{'='*60}\n")
         
@@ -468,6 +590,7 @@ def run_4g_test(args, config_loader):
 _CLI_ENV_MAPPING = {
     "count": "DEFAULT_SUBSCRIPTION_COUNT",
     "core_address": "CORE_ADDRESS",
+    "pyhss_address": "PYHSS_ADDRESS",
     "webui_port": "WEBUI_PORT",
     "username": "USERNAME",
     "password": "PASSWORD",
@@ -490,7 +613,7 @@ _CLI_ENV_MAPPING = {
     "tac": "TAC",
     "log_level": "LOG_LEVEL",
     "gtpu_port": "GTPU_PORT",
-    "upf_ip": "UPF_IP",
+    "ims_apn": "IMS_APN",
     "pcscf_ip": "PCSCF_IP",
     "pcscf_port": "PCSCF_PORT",
     "caller_phone": "CALLER_PHONE",
@@ -550,13 +673,25 @@ Examples:
   %(prog)s --mode seq-reg --imsi 460090000000001 460090000000002 --core-network free5gc --gnb-address 192.168.55.9 --core-address 192.168.55.211
 
   # Run VoNR IMS session: 5G reg + IMS PDU + SIP REGISTER + INVITE call.
-  # Full dialing options shown; --ims-domain is auto-derived from --plmn.
+  # The UPF address is learned from NGAP; full dialing options are shown.
   %(prog)s --mode vonr --core-network open5gs \\
       --plmn 46009 --imsi 460090000000001 \\
       --ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f \\
       --gnb-address 192.168.55.9 --core-address 192.168.55.53 \\
-      --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21 --pcscf-port 5060 \\
+      --pcscf-ip 172.22.0.21 --pcscf-port 5060 \\
       --caller-phone 13012345679 --callee-phone 13012345678
+
+  # Run VoLTE IMS session: 4G attach + default/ims PDN + SIP REGISTER.
+  # The SGW-U address and TEID are learned from S1AP; P-CSCF comes from PCO.
+  %(prog)s --mode volte --core-network open5gs \\
+      --plmn 46099 --imsi 460990000000001 \\
+      --ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f \\
+      --enb-address 192.168.100.10 --core-address 192.168.100.11 --mme-port 36412 \\
+      --apn internet --ims-apn ims --pcscf-port 5060 \\
+      --caller-phone 13012345679 --callee-phone 13012345678
+
+  # VoLTE REGISTER only (no call)
+  %(prog)s --mode volte --skip-call --imsi 460990000000001
 
   # VoNR REGISTER only (no call)
   %(prog)s --mode vonr --skip-call --imsi 460090000000001
@@ -576,8 +711,9 @@ Examples:
     # Operation mode
     parser.add_argument(
         "--mode", 
-        help="Operation mode: 'provision' for subscription management, 'ue-test' for 5G testing, '4g-test' for 4G testing, 'seq-reg' for sequential 2-round registration with GTP-U, 'vonr' for VoNR IMS SIP session",
-        choices=['provision', 'ue-test', '4g-test', 'seq-reg', 'vonr'],
+        help="Operation mode: 'provision', 'ue-test' (5G), '4g-test', 'seq-reg', "
+             "'vonr' (5G IMS), or 'volte' (4G IMS)",
+        choices=['provision', 'ue-test', '4g-test', 'seq-reg', 'vonr', 'volte'],
         default="provision"
     )
     
@@ -630,6 +766,12 @@ Examples:
     parser.add_argument(
         "--slices",
         help="S-NSSAI slice config as JSON, e.g. '{\"SST\": 1, \"SD\": \"010203\"}' (default: from .env SLICES)",
+        type=str,
+        default=None
+    )
+    parser.add_argument(
+        "--pyhss-address",
+        help="PyHSS REST API address for IMS provisioning (default: core address)",
         type=str,
         default=None
     )
@@ -795,7 +937,7 @@ Examples:
     # Sequential registration arguments
     parser.add_argument(
         "--imsi",
-        help="List of full IMSIs (15 digits each) for seq-reg/vonr mode, "
+        help="List of full IMSIs (15 digits each) for seq-reg/vonr/volte mode, "
              "e.g. --imsi 460090000000001 460090000000002. Overrides .env START_IMSI; "
              "when unset, the list is derived from the resolved start IMSI plus --count.",
         nargs='+',
@@ -809,16 +951,12 @@ Examples:
         default=None
     )
 
-    # VoNR-specific arguments
-    parser.add_argument(
-        "--upf-ip",
-        help="UPF GTP-U tunnel endpoint IP for VoNR (default: from .env UPF_IP or 172.22.0.8)",
-        type=str,
-        default=None
-    )
+    # VoNR/VoLTE IMS arguments. UPF and SGW-U user-plane endpoints are always
+    # learned from NGAP/S1AP and have no static CLI or .env equivalent.
     parser.add_argument(
         "--pcscf-ip",
-        help="P-CSCF SIP address for VoNR (default: from .env PCSCF_IP or 172.22.0.21)",
+        help="Explicit P-CSCF SIP address override (VoNR default: .env PCSCF_IP; "
+             "VoLTE default: NAS PCO-discovered address)",
         type=str,
         default=None
     )
@@ -835,8 +973,14 @@ Examples:
         default=None
     )
     parser.add_argument(
+        "--ims-apn",
+        help="IMS APN/DNN for VoLTE (default: from .env IMS_APN or 'ims')",
+        type=str,
+        default=None
+    )
+    parser.add_argument(
         "--caller-phone",
-        help="Caller phone number for VoNR INVITE (default: from .env CALLER_PHONE or 13012345679)",
+        help="Caller phone number for VoNR/VoLTE INVITE (default: from .env CALLER_PHONE or 13012345679)",
         type=str,
         default=None
     )
@@ -937,6 +1081,15 @@ Examples:
                 print("\n\u2713 VoNR IMS session establishment completed!")
             else:
                 print("\n\u2717 VoNR IMS session failed or partially completed.")
+                sys.exit(1)
+
+        elif args.mode == "volte":
+            success = run_volte(args, config_loader)
+
+            if success:
+                print("\n\u2713 VoLTE IMS session establishment completed!")
+            else:
+                print("\n\u2717 VoLTE IMS session failed or partially completed.")
                 sys.exit(1)
             
     except FileNotFoundError as e:

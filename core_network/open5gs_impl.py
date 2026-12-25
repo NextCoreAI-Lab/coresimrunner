@@ -49,7 +49,10 @@ class Open5GS(CoreNetwork):
         self.enable_ims = config_loader.get("ENABLE_IMS", "false").lower() == "true"
         if self.enable_ims:
             pyhss_port = config_loader.get("PYHSS_PORT", "8080")
-            pyhss_base = f"http://{self.network_config['ip']}:{pyhss_port}"
+            # PYHSS_ADDRESS (CLI --pyhss-address) wins over the core
+            # address: PyHSS runs in its own container, not on the WebUI.
+            pyhss_host = config_loader.get("PYHSS_ADDRESS") or self.network_config['ip']
+            pyhss_base = f"http://{pyhss_host}:{pyhss_port}"
             self.pyhss = PyHSSClient(
                 base_url=pyhss_base,
                 mcc=self.network_config["mcc"],
@@ -164,6 +167,24 @@ class Open5GS(CoreNetwork):
                 if self.enable_ims and self.pyhss:
                     self._provision_pyhss(imsi, imsi_index)
                 return imsi_index, True
+            if resp.status_code == 400:
+                # The WebUI rejects re-creating an existing subscriber (HTTP
+                # 400 duplicate key); treat "already exists" as success so
+                # provisioning is idempotent across repeated runs. Only the
+                # duplicate rejection takes this path -- any other failure
+                # surfaces as an error below instead of being masked.
+                check = session.get(f"{self.subscriber_url}/{imsi}", timeout=30)
+                if check.status_code == 200:
+                    logger.warning(
+                        f"Open5GS {imsi} already exists (POST 400 duplicate); "
+                        "treating as success"
+                    )
+                    if self.enable_ims and self.pyhss:
+                        self._provision_pyhss(imsi, imsi_index)
+                    return imsi_index, True
+            logger.error(
+                f"Open5GS POST {imsi} failed: HTTP {resp.status_code}: {resp.text[:200]}"
+            )
         except Exception as e:
             logger.error(f"Open5GS provisioning failed for {imsi}: {e}")
         return imsi_index, False
@@ -208,8 +229,11 @@ class Open5GS(CoreNetwork):
             resp = session.delete(delete_url, timeout=30)
             if resp.status_code in (200, 204):
                 return imsi_index, True
-        except Exception:
-            pass
+            logger.error(
+                f"Open5GS DELETE {imsi} failed: HTTP {resp.status_code}: {resp.text[:200]}"
+            )
+        except Exception as e:
+            logger.error(f"Open5GS deletion failed for {imsi}: {e}")
         return imsi_index, False
 
     def provision_subscriptions(self, count: int) -> bool:

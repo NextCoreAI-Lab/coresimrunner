@@ -24,7 +24,6 @@ Network topology (from sa-vonr-deploy-2.7.7-embedded.yaml):
 """
 
 import sys
-import os
 import time
 import struct
 import socket
@@ -39,15 +38,8 @@ from typing import Optional, Tuple, Dict, Any, List
 
 from loguru import logger
 
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-PROJECT_ROOT = os.path.join('/root', '5gc')
-for _p in (CRYPTOMOBILE_PATH, PYCRATE_PATH, PROJECT_ROOT):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
+# CryptoMobile comes from pip (git+https://github.com/mitshell/CryptoMobile.git),
+# see requirements.txt.
 try:
     from CryptoMobile.Milenage import Milenage
 except ImportError:
@@ -1100,6 +1092,14 @@ class GtpUTunnel:
         """
         sip_bytes = sip_message.encode() if isinstance(sip_message, str) else sip_message
 
+        # Print every outbound SIP message in full (request line, headers and
+        # body) so the dialled signalling can be inspected directly from the
+        # log without attaching a packet capture.
+        logger.info(
+            f"SIP TX --> {dst_ip}:{dst_port} ({len(sip_bytes)} bytes)\n"
+            + (sip_message if isinstance(sip_message, str)
+               else sip_bytes.decode("utf-8", errors="replace")))
+
         if len(sip_bytes) > self.SIP_PMTU_BUDGET:
             logger.debug(
                 f"SIP payload {len(sip_bytes)}B exceeds the {self.SIP_PMTU_BUDGET}B "
@@ -1909,6 +1909,11 @@ class VoNRSessionRunner:
     4. Optionally initiates a VoNR call (SIP INVITE)
     """
 
+    session_name = "VoNR"
+    access_name = "5G"
+    tunnel_endpoint_name = "UPF"
+    tunnel_endpoint_source = "NGAP"
+
     def __init__(self,
                  mcc: str = "460",
                  mnc: str = "09",
@@ -1917,7 +1922,6 @@ class VoNRSessionRunner:
                  opc: str = "71a121bb69baf3c0cc53fb5038a0131f",
                  gnb_address: str = "192.168.55.9",
                  amf_address: str = "192.168.55.53",
-                 upf_ip: str = "172.22.0.8",
                  pcscf_ip: str = "172.22.0.21",
                  pcscf_port: int = 5060,
                  ims_domain: str = None,
@@ -1936,7 +1940,6 @@ class VoNRSessionRunner:
             ki/opc: Subscriber credentials (hex)
             gnb_address: gNodeB IP (for NGAP SCTP + GTP-U downlink)
             amf_address: AMF IP for NGAP
-            upf_ip: UPF N3 address (GTP-U tunnel endpoint)
             pcscf_ip: P-CSCF SIP address
             pcscf_port: P-CSCF SIP port
             ims_domain: IMS home domain (auto-derived if None)
@@ -1962,7 +1965,6 @@ class VoNRSessionRunner:
         self.opc = opc
         self.gnb_address = gnb_address
         self.amf_address = amf_address
-        self.upf_ip = upf_ip
         self.pcscf_ip = pcscf_ip
         self.pcscf_port = pcscf_port
         self.ims_domain = ims_domain or f"ims.mnc{mnc.zfill(3)}.mcc{mcc}.3gppnetwork.org"
@@ -2031,7 +2033,9 @@ class VoNRSessionRunner:
             ue = gnb.ues[0]
             start = time.time()
             while time.time() - start < wait_timeout:
-                if ue.dnn2_ims_connected and ue.dnn2_ipv4:
+                if (ue.dnn2_ims_connected and ue.dnn2_ipv4
+                        and getattr(ue, "dnn2_upf_ip", None)
+                        and getattr(ue, "dnn2_gtp_teid", None)):
                     break
                 time.sleep(0.5)
 
@@ -2039,8 +2043,23 @@ class VoNRSessionRunner:
                 logger.error("IMS PDU session not established within timeout")
                 gnb.close()
                 return False
+            if not getattr(ue, "dnn2_upf_ip", None):
+                logger.error(
+                    "IMS PDU session is active but NGAP did not provide the "
+                    "IMS UPF N3 address; refusing to use a static fallback"
+                )
+                gnb.close()
+                return False
+            if not getattr(ue, "dnn2_gtp_teid", None):
+                logger.error(
+                    "IMS PDU session is active but NGAP did not provide the "
+                    "IMS UPF TEID"
+                )
+                gnb.close()
+                return False
 
-            # Extract IMS session parameters
+            # Extract IMS session parameters. The endpoint below is exactly the
+            # one carried in the NGAP PDUSessionResourceSetupRequestTransfer.
             self.ims_ipv4 = ue.dnn2_ipv4
             self.ims_teid = ue.dnn2_gtp_teid
             # QFI of the IMS default QoS flow (parsed from the NGAP
@@ -2049,16 +2068,13 @@ class VoNRSessionRunner:
             # "Off-filter". Fall back to 1 (5G default flow) if not reported.
             _qfi = getattr(ue, "dnn2_ims_qos", None)
             self.ims_qfi = int(_qfi) if _qfi else 1
-            # Always use the configured UPF IP (docker internal) instead of
-            # the NGAP-advertised IP which may be the host/external IP.
-            # The UPF listens on its docker IP (e.g., 172.22.0.8) for GTP-U.
-            self.ims_upf_ip = self.upf_ip
+            self.ims_upf_ip = ue.dnn2_upf_ip
 
             logger.info(f"  IMS PDU session established:")
             logger.info(f"    IMS IPv4: {self.ims_ipv4}")
-            logger.info(f"    IMS TEID: 0x{self.ims_teid}")
+            logger.info(f"    IMS TEID: 0x{int(self.ims_teid, 16):08x}")
             logger.info(f"    IMS QFI:  {self.ims_qfi}")
-            logger.info(f"    UPF IP:   {self.ims_upf_ip}")
+            logger.info(f"    UPF IP:   {self.ims_upf_ip} (learned from NGAP)")
             logger.info(f"    Internet IPv4: {ue.dnn_ipv4}")
 
             # Keep gNB alive (don't close - we need the sessions)
@@ -2069,6 +2085,10 @@ class VoNRSessionRunner:
             logger.error(f"Failed to establish PDU sessions: {e}")
             import traceback
             traceback.print_exc()
+            try:
+                gnb.close()
+            except Exception:
+                pass
             return False
 
     # ------------------------------------------------------------------
@@ -2085,8 +2105,11 @@ class VoNRSessionRunner:
             qfi=getattr(self, "ims_qfi", None),
         )
         self.tunnel.start_listener()
-        logger.info(f"GTP-U tunnel opened: UE({self.ims_ipv4}) -> UPF({self.ims_upf_ip}) "
-                    f"TEID=0x{self.ims_teid}")
+        logger.info(
+            f"GTP-U tunnel opened: UE({self.ims_ipv4}) -> "
+            f"{self.tunnel_endpoint_name}({self.ims_upf_ip}) "
+            f"TEID=0x{int(self.ims_teid, 16):08x}"
+        )
 
     def sip_register(self) -> bool:
         """
@@ -2132,11 +2155,9 @@ class VoNRSessionRunner:
         logger.info("  [2.2] Waiting for 401 Unauthorized...")
         resp = self.tunnel.wait_response(timeout=10.0, call_id=self.sip_call_id)
         if resp is None:
-            logger.warning("  No SIP response received (401 expected). "
-                           "This may be normal if GTP-U downlink routing is not configured. "
-                           "Check P-CSCF logs or tshark capture for verification.")
-            # Try to proceed anyway - the REGISTER was likely forwarded
-            return self._try_authenticated_register(branch)
+            logger.error("  No SIP response received (401 expected). "
+                         "Check GTP-U routing, P-CSCF reachability and captures.")
+            return False
 
         status = resp.get("status_code", 0)
         logger.info(f"  Received SIP {status} {resp.get('reason', '')}")
@@ -2148,9 +2169,10 @@ class VoNRSessionRunner:
 
         if status != 401:
             logger.warning(f"  Unexpected status code: {status} (expected 401)")
-            if status >= 200:
+            if 200 <= status < 300:
                 self.registered = True
-            return self._try_authenticated_register(branch)
+                return True
+            return False
 
         # --- Step 3: Parse WWW-Authenticate and compute AKA response ---
         logger.info("  [2.3] Computing IMS AKA response...")
@@ -2222,46 +2244,20 @@ class VoNRSessionRunner:
         logger.info("  [2.5] Waiting for 200 OK...")
         resp2 = self.tunnel.wait_response(timeout=10.0, call_id=self.sip_call_id)
         if resp2 is None:
-            logger.warning("  No response to authenticated REGISTER. "
-                           "Check P-CSCF/S-CSCF logs for verification.")
-            return self._try_authenticated_register(branch)
+            logger.error("  No response to authenticated REGISTER. "
+                         "Check P-CSCF/S-CSCF logs and captures.")
+            return False
 
         status2 = resp2.get("status_code", 0)
         logger.info(f"  Received SIP {status2} {resp2.get('reason', '')}")
 
-        if status2 == 200:
+        if 200 <= status2 < 300:
             self.registered = True
             logger.info("  SIP REGISTER successful! UE is now IMS registered.")
             return True
-        else:
-            logger.warning(f"  SIP REGISTER returned {status2} (may still proceed)")
-            return status2 >= 200
 
-    def _try_authenticated_register(self, branch: str) -> bool:
-        """
-        Attempt to send an authenticated REGISTER even without receiving 401.
-        Uses a pre-computed nonce-less auth header.
-        """
-        logger.info("  [Fallback] Attempting REGISTER with empty auth (for capture verification)...")
-        self.sip_cseq += 1
-        branch2 = _gen_branch()
-        register = build_sip_register(
-            ue_ip=self.ims_ipv4,
-            ue_port=5060,
-            imsi=self.imsi,
-            ims_domain=self.ims_domain,
-            pcscf_host=self.pcscf_ip,
-            branch=branch2,
-            call_id=self.sip_call_id,
-            from_tag=self.sip_from_tag,
-            cseq=self.sip_cseq,
-            contact_uuid=self.sip_contact_uuid,
-            imei=self.imei,
-        )
-        self.tunnel.send_sip(register, self.pcscf_ip, self.pcscf_port)
-        logger.info("  REGISTER sent. Verify with: tshark -i docker_open5gs_default "
-                     "-Y 'sip' -f 'port 5060 or port 4060 or port 6060'")
-        return True
+        logger.error(f"  SIP REGISTER failed with {status2}")
+        return False
 
     # ------------------------------------------------------------------
     # Phase 3: VoNR Call (SIP INVITE)
@@ -2726,12 +2722,12 @@ class VoNRSessionRunner:
             True if all phases succeeded
         """
         print(f"\n{'='*70}")
-        print(f"  VoNR Session Establishment (5G IMS + SIP)")
+        print(f"  {self.session_name} Session Establishment ({self.access_name} IMS + SIP)")
         print(f"{'='*70}")
         print(f"  IMSI:       {self.imsi}")
         print(f"  IMS Domain: {self.ims_domain}")
         print(f"  P-CSCF:     {self.pcscf_ip}:{self.pcscf_port}")
-        print(f"  UPF:        {self.upf_ip}")
+        print(f"  {self.tunnel_endpoint_name}: learned from {self.tunnel_endpoint_source}")
         print(f"  gNB:        {self.gnb_address}")
         print(f"  AMF:        {self.amf_address}")
         print(f"  Caller:     {self.caller_phone}")
@@ -2746,12 +2742,14 @@ class VoNRSessionRunner:
             logger.error("Phase 1 FAILED: PDU session establishment")
             return False
 
-        # Phase 2: SIP Registration
+        # Phase 2: SIP Registration. A call or SMS must never be attempted on
+        # top of an unconfirmed registration.
         if not self.sip_register():
-            logger.warning("Phase 2: SIP registration may not have completed. "
-                           "Verify with packet capture.")
+            logger.error("Phase 2 FAILED: IMS SIP registration")
+            self.close()
+            return False
 
-        # Phase 3: VoNR Call (optional)
+        # Phase 3: Call (optional)
         call_ok = False
         if not skip_call:
             call_ok = self.make_vonr_call()
@@ -2783,13 +2781,14 @@ class VoNRSessionRunner:
         # Summary
         logger.info("")
         logger.info("=" * 70)
-        logger.info("VoNR Session Summary:")
-        logger.info(f"  5G Registration:  OK")
+        logger.info(f"{self.session_name} Session Summary:")
+        logger.info(f"  {self.access_name} Registration:  OK")
         logger.info(f"  Internet PDU:     OK")
-        logger.info(f"  IMS PDU:          OK (IPv4={self.ims_ipv4})")
+        logger.info(f"  IMS PDU:          OK (IPv4={self.ims_ipv4}, "
+                    f"{self.tunnel_endpoint_name}={self.ims_upf_ip})")
         logger.info(f"  SIP REGISTER:     {'OK' if self.registered else 'Sent (verify via capture)'}")
         if not skip_call:
-            logger.info(f"  VoNR Call:        "
+            logger.info(f"  {self.session_name} Call:        "
                         f"{'ESTABLISHED (INVITE -> 200 OK -> ACK)' if call_ok else 'NOT established (see log/capture)'}")
         if sms_text is not None:
             logger.info(f"  SMS over IMS:     {'OK' if sms_sent else 'Failed'}")
@@ -2841,13 +2840,22 @@ class VoNRSessionRunner:
         logger.info(f"  # Check S-CSCF logs:")
         logger.info(f"  docker logs scscf --tail 50")
 
-        # Cleanup
+        # A run is successful only when every requested phase completed.
+        success = (self.registered
+                   and (skip_call or call_ok)
+                   and (sms_text is None or sms_sent))
+
+        self.close()
+        return success
+
+    def close(self):
+        """Close the SIP tunnel and the access-network context."""
         if self.tunnel:
             self.tunnel.close()
-        if hasattr(self, '_gnb'):
+            self.tunnel = None
+        if hasattr(self, '_gnb') and self._gnb is not None:
             self._gnb.close()
-
-        return self.registered
+            self._gnb = None
 
 
 # ---------------------------------------------------------------------------
@@ -2872,9 +2880,10 @@ Examples:
   # REGISTER + SMS over IMS (no voice call)
   python vonr_session.py --skip-call --smsc 13012345600 --sms-text "Hi IMS"
 
-  # Custom configuration
+  # Custom configuration. The UPF address is learned from NGAP and cannot be
+  # supplied statically.
   python vonr_session.py --imsi 460090000000001 --gnb-address 192.168.55.9 \\
-    --amf-address 192.168.55.53 --upf-ip 172.22.0.8 --pcscf-ip 172.22.0.21
+    --amf-address 192.168.55.53 --pcscf-ip 172.22.0.21
         """
     )
 
@@ -2890,8 +2899,6 @@ Examples:
                         help="gNodeB IP address")
     parser.add_argument("--amf-address", default="192.168.55.53",
                         help="AMF IP address")
-    parser.add_argument("--upf-ip", default="172.22.0.8",
-                        help="UPF GTP-U address")
     parser.add_argument("--pcscf-ip", default="172.22.0.21",
                         help="P-CSCF SIP address")
     parser.add_argument("--pcscf-port", type=int, default=5060,
@@ -2930,7 +2937,6 @@ Examples:
         opc=args.opc,
         gnb_address=args.gnb_address,
         amf_address=args.amf_address,
-        upf_ip=args.upf_ip,
         pcscf_ip=args.pcscf_ip,
         pcscf_port=args.pcscf_port,
         ims_domain=args.ims_domain,

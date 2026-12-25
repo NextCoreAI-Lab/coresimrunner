@@ -7,23 +7,12 @@ into CoreSimRunner, enabling multi-UE concurrent testing capabilities.
 """
 
 import sys
-import os
 import time
 import threading
 import queue
 import json
 from typing import List, Dict, Optional
 from loguru import logger
-
-# Add workspace libraries to Python path
-WORKSPACE_ROOT = '/root'
-PYCRATE_PATH = os.path.join(WORKSPACE_ROOT, 'pycrate')
-CRYPTOMOBILE_PATH = os.path.join(WORKSPACE_ROOT, 'CryptoMobile')
-
-if PYCRATE_PATH not in sys.path:
-    sys.path.insert(0, PYCRATE_PATH)
-if CRYPTOMOBILE_PATH not in sys.path:
-    sys.path.insert(0, CRYPTOMOBILE_PATH)
 
 from coresimrunner.runner.config_loader import ConfigLoader
 from coresimrunner.integration.integrated_messages import imsi_from_index
@@ -49,6 +38,7 @@ class UETestRunner:
                  opc: str = None,
                  dnn: str = None,
                  amf_port: int = 38412,
+                 slices: dict = None,
                  sst: int = None,
                  sd: Optional[int] = None,
                  tac: str = "000001",
@@ -71,6 +61,7 @@ class UETestRunner:
             amf_port: AMF SCTP port (default: 38412)
             sst: Slice/Service Type
             sd: Slice Differentiator (optional)
+            slices: Full slice config dict (e.g. {"SST": 1} without an SD); wins over the .env SLICES value so per-deployment NGSetup S_NSSAI stays consistent
             tac: Tracking Area Code
             gnb_id: gNodeB ID
             gnb_nr_cell_id: NR Cell ID
@@ -106,17 +97,26 @@ class UETestRunner:
         ims_val = self._get_config_value("ENABLE_IMS", "false")
         self.enable_ims = ims_val.lower() in ('true', '1', 'yes')
         
-        # Handle SLICES configuration from .env
-        slices_config = self._get_config_value("SLICES", '{"SST": 1}')
-        try:
-            self.slices = json.loads(slices_config.replace("'", '"'))
-        except (json.JSONDecodeError, ValueError):
-            # Fallback to default if parsing fails
-            self.slices = {"SST": 1}
-        
-        # Normalize SD: convert hex string (e.g. "010203") to integer
-        if "SD" in self.slices and isinstance(self.slices["SD"], str):
-            self.slices["SD"] = int(self.slices["SD"], 16)
+        # Handle SLICES configuration: explicit argument wins over .env so
+        # an SD-less slice (e.g. Open5GS) can be expressed from the CLI
+        if slices is not None:
+            self.slices = dict(slices)
+            try:
+                if "SD" in self.slices and isinstance(self.slices["SD"], str):
+                    self.slices["SD"] = int(self.slices["SD"], 16)
+            except ValueError:
+                # A malformed explicit SD must not abort the run
+                self.slices["SD"] = None
+        else:
+            slices_config = self._get_config_value("SLICES", '{"SST": 1}')
+            try:
+                self.slices = json.loads(slices_config.replace("'", '"'))
+                # Normalize SD: convert hex string (e.g. "010203") to integer
+                if "SD" in self.slices and isinstance(self.slices["SD"], str):
+                    self.slices["SD"] = int(self.slices["SD"], 16)
+            except (json.JSONDecodeError, ValueError):
+                # Fallback to default if parsing fails
+                self.slices = {"SST": 1}
         
         # Override SST/SD if explicitly provided
         if sst is not None:

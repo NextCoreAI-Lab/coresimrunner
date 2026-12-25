@@ -20,6 +20,8 @@ env/
 *.swo
 
 # Data
+.diag/
+_testlogs/
 *.log
 *.pcap
 *.pcapng

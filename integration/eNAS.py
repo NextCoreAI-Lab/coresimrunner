@@ -562,6 +562,50 @@ def _decode_pdn_connectivity_accept(ies):
 # Utility Decoders
 # ---------------------------------------------------------------------------
 
+def decode_protocol_configuration_options(pco):
+    """Decode the additional-parameter list in a PCO container (TS 24.008)."""
+    if not pco:
+        return []
+    data = bytes(pco)
+    parameters = []
+    pos = 1  # extension bit, spare bits and configuration protocol
+    while pos < len(data):
+        if len(data) - pos < 3:
+            raise ValueError("Truncated PCO protocol identifier or length")
+        protocol_id = int.from_bytes(data[pos:pos + 2], 'big')
+        content_length = data[pos + 2]
+        pos += 3
+        end = pos + content_length
+        if end > len(data):
+            raise ValueError(
+                f"PCO parameter 0x{protocol_id:04x} exceeds container length"
+            )
+        parameters.append((protocol_id, data[pos:end]))
+        pos = end
+    return parameters
+
+
+def decode_pcscf_addresses(pco):
+    """Return P-CSCF IPv4/IPv6 addresses carried by PCO protocol IDs 000c/0001."""
+    addresses = {'ipv4': [], 'ipv6': []}
+    for protocol_id, content in decode_protocol_configuration_options(pco):
+        if protocol_id == 0x000C:
+            family, size, key = socket.AF_INET, 4, 'ipv4'
+        elif protocol_id == 0x0001:
+            family, size, key = socket.AF_INET6, 16, 'ipv6'
+        else:
+            continue
+        if not content or len(content) % size:
+            raise ValueError(
+                f"Invalid P-CSCF {key} content length: {len(content)}"
+            )
+        for pos in range(0, len(content), size):
+            address = socket.inet_ntop(family, content[pos:pos + size])
+            if address not in addresses[key]:
+                addresses[key].append(address)
+    return addresses
+
+
 def decode_pdn_address(iei):
     """
     Decode PDN address IE.

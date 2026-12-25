@@ -80,6 +80,32 @@
             "priorityLevel": 8
           }
         },
+        "ims": {
+          "sscModes": {
+            "defaultSscMode": "SSC_MODE_1",
+            "allowedSscModes": [
+              "SSC_MODE_2",
+              "SSC_MODE_3"
+            ]
+          },
+          "pduSessionTypes": {
+            "defaultSessionType": "IPV4",
+            "allowedSessionTypes": [
+              "IPV4"
+            ]
+          },
+          "sessionAmbr": {
+            "uplink": "200 Mbps",
+            "downlink": "100 Mbps"
+          },
+          "5gQosProfile": {
+            "5qi": 9,
+            "arp": {
+              "priorityLevel": 8
+            },
+            "priorityLevel": 8
+          }
+        },
         "internet2": {
           "sscModes": {
             "defaultSscMode": "SSC_MODE_1",
@@ -140,6 +166,32 @@
             "priorityLevel": 8
           }
         },
+        "ims": {
+          "sscModes": {
+            "defaultSscMode": "SSC_MODE_1",
+            "allowedSscModes": [
+              "SSC_MODE_2",
+              "SSC_MODE_3"
+            ]
+          },
+          "pduSessionTypes": {
+            "defaultSessionType": "IPV4",
+            "allowedSessionTypes": [
+              "IPV4"
+            ]
+          },
+          "sessionAmbr": {
+            "uplink": "200 Mbps",
+            "downlink": "100 Mbps"
+          },
+          "5gQosProfile": {
+            "5qi": 9,
+            "arp": {
+              "priorityLevel": 8
+            },
+            "priorityLevel": 8
+          }
+        },
         "internet2": {
           "sscModes": {
             "defaultSscMode": "SSC_MODE_1",
@@ -175,6 +227,9 @@
         "dnnInfos": [
           {
             "dnn": "internet"
+          },
+          {
+            "dnn": "ims"
           }
         ]
       },
@@ -182,6 +237,9 @@
         "dnnInfos": [
           {
             "dnn": "internet"
+          },
+          {
+            "dnn": "ims"
           }
         ]
       }
@@ -202,6 +260,9 @@
         "smPolicyDnnData": {
           "internet": {
             "dnn": "internet"
+          },
+          "ims": {
+            "dnn": "ims"
           }
         }
       },
@@ -213,6 +274,9 @@
         "smPolicyDnnData": {
           "internet": {
             "dnn": "internet"
+          },
+          "ims": {
+            "dnn": "ims"
           }
         }
       }
