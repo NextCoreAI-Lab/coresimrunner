@@ -1,5 +1,11 @@
 # CoreSimRunner
 
+[![Version](https://img.shields.io/badge/version-v1.4.0-blue)](https://github.com/NextCoreAI-Lab/coresimrunner/tree/v1.4.0)
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-green)](LICENSE)
+[![Open5GS supported](https://img.shields.io/badge/Open5GS-supported-orange)](docs/open5gs.md)
+[![Free5GC supported](https://img.shields.io/badge/Free5GC-supported-orange)](docs/free5gc.md)
+
 Automated 5G/4G core network testing tool: subscription provisioning,
 multi-UE registration, session establishment and VoNR/VoLTE IMS calls —
 against **Open5GS** and **Free5GC**.
