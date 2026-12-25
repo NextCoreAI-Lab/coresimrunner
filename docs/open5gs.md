@@ -167,23 +167,6 @@ Precedence for UE tests: `--start-imsi` → `--initial-imsi-index`
 (expanded to a full IMSI using `--plmn`). Every value is validated as a
 15-digit IMSI matching the PLMN.
 
-```bash
-# Range of 3 UEs starting at an explicit IMSI
-coresimrunner --mode ue-test --core-network open5gs --count 3 \
-        --plmn 46009 --start-imsi 460090000000005 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --dnn internet --tac 000001
-
-# Explicit IMSI list for seq-reg
-coresimrunner --mode seq-reg --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 460090000000002 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11
-```
-
 ## Common Commands
 
 ```bash
