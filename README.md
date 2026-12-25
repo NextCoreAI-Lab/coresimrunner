@@ -86,16 +86,16 @@ Every option is a CLI flag; omitted flags fall back to built-in defaults.
 | `--core-network` | `free5gc` or `open5gs` | `--core-network open5gs` |
 | `--core-address` | Core network IP (WebUI API + AMF/MME SCTP) | `--core-address 192.168.100.11` |
 | `--webui-port` | WebUI API port (Open5GS default 9999, Free5GC default 5000) | `--webui-port 9999` |
-| `--username` / `--password` | WebUI login credentials | `--username admin --password 1423` |
+| `--username`, `--password` | WebUI login credentials | `--username admin --password 1423` |
 | `--plmn` | MCC+MNC combined | `--plmn 46009` |
-| `--ki` / `--opc` | Subscriber authentication keys (Ki / OPc, hex) | `--ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f` |
-| `--gnb-address` / `--enb-address` | gNodeB / eNodeB IP | `--gnb-address 192.168.100.10`<br>`--enb-address 192.168.55.9` |
-| `--dnn` / `--apn` | Data network name (5G / 4G) | `--dnn internet`<br>`--apn internet` |
+| `--ki`, `--opc` | Subscriber authentication keys (Ki, OPc, hex) | `--ki 12341234123412341234123412340000 --opc 71a121bb69baf3c0cc53fb5038a0131f` |
+| `--gnb-address`, `--enb-address` | gNodeB, eNodeB IP | `--gnb-address 192.168.100.10`<br>`--enb-address 192.168.55.9` |
+| `--dnn`, `--apn` | Data network name (5G, 4G) | `--dnn internet`<br>`--apn internet` |
 | `--slices` | S-NSSAI as JSON (SD is a hex string) | `--slices '{"SST": 1, "SD": "010203"}'` |
 | `--enable-ims` | Also provision IMS subscribers to pyHSS; disabled by default | `--enable-ims` |
 | `--pyhss-address` | pyHSS REST API address (defaults to the core address) | `--pyhss-address 172.22.0.18` |
-| `--pcscf-ip` / `--pcscf-port` | Explicit P-CSCF override (otherwise learned from NGAP/S1AP signalling + NAS PCO) | `--pcscf-ip 172.22.0.21 --pcscf-port 5060` |
-| `--smsc` / `--sms-text` / `--sms-dest` | SMS over IMS (SMSC, message text, recipient) | `--smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678` |
+| `--pcscf-ip`, `--pcscf-port` | Explicit P-CSCF override (otherwise learned from NGAP/S1AP signalling + NAS PCO) | `--pcscf-ip 172.22.0.21 --pcscf-port 5060` |
+| `--smsc`, `--sms-text`, `--sms-dest` | SMS over IMS (SMSC, message text, recipient) | `--smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678` |
 
 The UE identity is a full 15-digit IMSI (`MCC + MNC + MSIN`), always
 given on the command line:
@@ -103,8 +103,8 @@ given on the command line:
 | Option | Meaning | Example |
 |--------|---------|---------|
 | `--start-imsi` | Single UE, or first of a `--count` range | `--start-imsi 460090000000001` |
-| `--imsi` | Explicit list (seq-reg / vonr / volte) | `--imsi 460090000000001 460090000000002` |
-| `--initial-imsi-index` | Provisioning index / fallback start IMSI | `--initial-imsi-index 1` |
+| `--imsi` | Explicit list (seq-reg, vonr, volte) | `--imsi 460090000000001 460090000000002` |
+| `--initial-imsi-index` | Provisioning index, fallback start IMSI | `--initial-imsi-index 1` |
 
 Precedence: `--start-imsi` → `--initial-imsi-index`; the index is
 expanded to a full IMSI using `--plmn`, and every value is validated as
@@ -114,11 +114,11 @@ a 15-digit IMSI matching the PLMN.
 
 | Mode | Description |
 |------|-------------|
-| `provision` | add / `--delete` / `--delete-all` |
+| `provision` | add, `--delete`, `--delete-all` |
 | `ue-test` | 5G registration + PDU sessions |
 | `4g-test` | 4G attach + EPS bearers |
 | `seq-reg` | GTP-U sequential registration |
-| `vonr` | IMS registration / call / SMS |
+| `vonr` | IMS registration, call, SMS |
 | `volte` | same IMS flow over 4G S1-U |
 
 
