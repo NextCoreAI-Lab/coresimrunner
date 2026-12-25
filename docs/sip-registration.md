@@ -149,50 +149,9 @@ Phase 1 (VoLTE)  4G attach (S1AP/SCTP): default internet APN, then a separate
 | `--skip-call` | off | Register only, no call (usually combined with SMS) |
 | `--smsc` / `--sms-text` / `--sms-dest` | empty | SMS parameters, see [sms-over-ims.md](sms-over-ims.md) |
 
-> Every parameter can be given on the command line (full-parameter
-> invocation); legacy `.env` reading is deprecated and will be removed.
-
-## Full Examples
-
-```bash
-# 5G registration + IMS PDU + SIP REGISTER only
-# (omitting only parameters that have built-in defaults)
-coresimrunner --mode vonr --skip-call --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --pcscf-ip 172.22.0.21 --pcscf-port 5060
-
-# Every parameter explicit (values match the built-in defaults); the IMS
-# UPF endpoint is learned from NGAP and cannot be supplied statically
-coresimrunner --mode vonr --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
-        --caller-phone 13012345679 --callee-phone 13012345678
-
-# VoLTE: full-parameter registration + call; SGW-U learned from S1AP,
-# P-CSCF learned from NAS PCO (--pcscf-ip would only override it)
-coresimrunner --mode volte --core-network open5gs \
-        --plmn 46099 --imsi 460990000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --enb-address 192.168.55.9 --core-address 192.168.55.53 \
-        --enb-id 1 --enb-cell-id 1000000 --tac 0001 \
-        --apn internet --ims-apn ims --imeisv 4370816125816151 \
-        --pcscf-port 5060 \
-        --caller-phone 13012345679 --callee-phone 13012345678
-
-# VoLTE registration only (no voice call)
-coresimrunner --mode volte --core-network open5gs --skip-call \
-        --plmn 46099 --imsi 460990000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --enb-address 192.168.55.9 --core-address 192.168.55.53
-```
+Copy-pasteable command lines for both modes live in the per-core guides:
+[open5gs.md](open5gs.md#common-commands) /
+[free5gc.md](free5gc.md#common-commands).
 
 ## Verification and Troubleshooting
 

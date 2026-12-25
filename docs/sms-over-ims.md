@@ -60,40 +60,8 @@ Key points:
 | `--sms-dest` | same as `--callee-phone` | Recipient number (TP-DA) |
 | `--skip-call` | off | Register + SMS only, no voice call |
 
-> Legacy `.env` keys `SMSC_ADDR` / `SMS_TEXT` / `SMS_DEST` still work
-> but are deprecated and will be removed — use the CLI options.
-
-## Usage Examples
-
-```bash
-# Register + send an SMS (no voice call)
-coresimrunner --mode vonr --skip-call --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
-        --smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678
-
-# Register + VoNR call + SMS after hangup (one full session)
-coresimrunner --mode vonr --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
-        --caller-phone 13012345679 --callee-phone 13012345678 \
-        --smsc 13012345600 --sms-text "Hi" --sms-dest 13012345678
-
-# Every IMS parameter explicit
-coresimrunner --mode vonr --skip-call --core-network open5gs \
-        --plmn 46009 --imsi 460090000000001 \
-        --ki 12341234123412341234123412340000 \
-        --opc 71a121bb69baf3c0cc53fb5038a0131f \
-        --gnb-address 192.168.100.10 --core-address 192.168.100.11 \
-        --pcscf-ip 172.22.0.21 --pcscf-port 5060 \
-        --smsc 13012345600 --sms-text "Hello IMS" --sms-dest 13012345678
-```
+Copy-pasteable command lines (register + call + SMS combinations) live
+in the per-core guides, e.g. [open5gs.md](open5gs.md#common-commands).
 
 Successful log example:
 
@@ -121,7 +89,7 @@ tshark -i <iface> -Y 'sip.CSeq.method=="MESSAGE"' -V | less
 
 | Symptom | Likely cause |
 |---------|--------------|
-| `No SMSC address configured` | `--smsc` not set (legacy `SMSC_ADDR` deprecated) |
+| `No SMSC address configured` | `--smsc` not set |
 | SMS phase never starts | `--sms-text` not set — it is the switch for the SMS phase |
 | MESSAGE sent but no response | GTP-U downlink routing broken (same troubleshooting as SIP registration), or the SMSC is not deployed / address wrong |
 | SMSC returns 4xx/5xx | SMSC-side configuration: check the IP-SM-GW route and whether the user has the SMS service enabled |
