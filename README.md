@@ -145,6 +145,9 @@ with the full parameter set. Copy-pasteable examples for every mode:
 [docs/open5gs.md](docs/open5gs.md#common-commands) /
 [docs/free5gc.md](docs/free5gc.md#common-commands).
 
+See [Message Flows](docs/message-flows.md) for 5G/4G registration and session
+establishment, IMS SIP registration, voice calls, and SMS.
+
 Full option list and descriptions: `coresimrunner --help`.
 
 ## License
