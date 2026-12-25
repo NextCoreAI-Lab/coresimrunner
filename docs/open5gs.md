@@ -5,10 +5,7 @@ and drives registration directly over **NGAP/SCTP** (5G, AMF) or
 **S1AP/SCTP** (4G, MME), syncing subscriptions to **pyHSS** when IMS is
 enabled. This document covers Open5GS-specific configuration and
 behavior; for generic installation, configuration keys and CLI rules see
-[README](../README.md). VoNR and VoLTE sessions never take a static
-UPF/SGW-U address: the user-plane endpoint is learned from the control
-plane (NGAP on 5G, S1AP on 4G) and the P-CSCF from NAS PCO unless
-explicitly overridden.
+[README](../README.md).
 
 ## Connection Parameters
 
@@ -27,10 +24,6 @@ coresimrunner --core-network open5gs \
         --ki 12341234123412341234123412340000 \
         --opc 71a121bb69baf3c0cc53fb5038a0131f
 ```
-
-> Legacy `.env` files (keys such as `CORE_ADDRESS` / `WEBUI_PORT` /
-> `USERNAME` / `PASSWORD`) still work but are deprecated and will be
-> removed — always use full-parameter invocations as above.
 
 ## Authentication
 
@@ -64,9 +57,7 @@ subscriber data for SIP registration
 | Setting | Notes |
 |---------|-------|
 | `--enable-ims` / `--no-ims` | Enable / disable pyHSS provisioning (default off) |
-| pyHSS API | `http://<CORE_ADDRESS>:8080` (port 8080; currently only changeable via the legacy `PYHSS_PORT` key) |
-| `--ki` / `--opc` | Must match the core network side, otherwise IMS AKA authentication fails |
-
+| pyHSS API | `http://<PYHSS_ADDRESS>:8080` (defaults to the core address; `--pyhss-address` overrides the host, the port via the legacy `PYHSS_PORT` key) |
 Inside pyHSS each user is written in the order **APN → AuC → Subscriber →
 IMS Subscriber** (enforced inside `provision_ims_subscriber`).
 

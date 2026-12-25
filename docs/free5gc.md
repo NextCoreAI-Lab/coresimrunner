@@ -23,9 +23,6 @@ coresimrunner --core-network free5gc \
         --opc 71a121bb69baf3c0cc53fb5038a0131f
 ```
 
-> Legacy `.env` files still work but are deprecated and will be removed —
-> always use full-parameter invocations as above.
-
 ## Authentication
 
 Unlike Open5GS (CSRF + session), the Free5GC Webconsole uses a JWT-style
@@ -46,8 +43,6 @@ All of this is handled automatically by
   copy of the template with `ueId` / `plmnID` filled in for the current
   IMSI/PLMN, and a unique `gpsis` value `msisdn-09<index>` to avoid
   conflicts between subscriptions
-- The full 15-digit IMSI is composed from `PLMN` + `INITIAL_IMSI_INDEX`
-  (TS 23.003; the MSIN width is derived from the MNC length)
 
 ## Supported Modes
 
