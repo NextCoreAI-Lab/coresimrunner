@@ -110,15 +110,20 @@ confirmed against a live 21-container Open5GS 2.8.0 VoLTE deployment.
    docker exec sgwu netstat -ulnp | grep 2152   # must listen on the container IP
    ```
 
-2. **UE subnets must be routed toward the UPF on the docker host.** UE
-   IPs come from the SMF pools (`internet`, `ims`); the P-CSCF replies
-   to the UE IP via the host, which needs explicit routes. Without them
-   the REGISTER reaches P-CSCF but the 401 response is silently lost:
+2. **The P-CSCF must have a return route to the UE subnets.** UE IPs
+   come from the SMF pools (`internet`, `ims`); the P-CSCF replies to
+   the UE IP at the IP layer, so the route toward the UPF/SGW-U must
+   exist **inside the P-CSCF container** — the deployment's init
+   scripts add it (`172.28.0.0/16` / `172.29.0.0/16` via the UPF
+   container IP). Without it the REGISTER reaches P-CSCF but the 401
+   response is silently lost:
 
    ```bash
-   ip route add 172.28.0.0/16 via <UPF_IP>   # internet pool (see smf.yaml)
-   ip route add 172.29.0.0/16 via <UPF_IP>   # ims pool (see smf.yaml)
-   ip route | grep 172.29                    # verify
+   docker exec pcscf ip route | grep 172.29
+   #   expect: 172.29.0.0/16 via <UPF_IP>
+   # missing? re-add inside the container (UPF_IP = upf container IP):
+   docker exec pcscf ip route add 172.28.0.0/16 via <UPF_IP>
+   docker exec pcscf ip route add 172.29.0.0/16 via <UPF_IP>
    ```
 
 3. **Kamailio images must self-start.** Generic `docker_kamailio` tags
@@ -139,7 +144,7 @@ deployment):
 | Symptom | Root cause |
 |---------|-----------|
 | `GTP-U recv: inbound SIP/UDP REGISTER ...` shows our own outgoing packet | SGW-U advertises the host IP while host port 2152 has no SGW-U behind it |
-| REGISTER reaches P-CSCF (tcpdump) but no 401 ever returns | UE subnet missing a host route toward the UPF |
+| REGISTER reaches P-CSCF (tcpdump) but no 401 ever returns | P-CSCF container has no return route to the UE subnet (`docker exec pcscf ip route`) |
 | ICMP port-unreachable (type 3 code 3) arrives over GTP-U after REGISTER | P-CSCF not listening on 5060 (Kamailio never started) |
 | Attach OK, E-RAB=6 setup seen, but IMS PDN times out with `ims_pdn=False` | The ESM NAS rides inside each E-RAB item of `E-RABSetupRequest` (TS 36.413), not as a top-level IE; handled by the current UE code |
 
