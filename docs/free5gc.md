@@ -59,45 +59,18 @@ All of this is handled automatically by
 
 ## Known Free5GC AMF Differences
 
-`integration/integrated_ue.py` and `integration/integrated_gnb.py` carry
-several compatibility workarounds for the Free5GC AMF — useful reference
-if you hit similar behavioral differences (Open5GS behaves differently
-in every one of these points):
+`integration/integrated_ue.py` / `integrated_gnb.py` work around these
+Free5GC AMF behaviors (Open5GS differs in every one of them):
 
-- Free5GC delivers **Service Accept** inside `DownlinkNASTransport`
-  instead of the Open5GS-style `InitialContextSetupRequest`
-- On session release Free5GC sends the release command in a
-  `DownlinkNASTransport` (DL NAS Transport) instead of
-  `PDUSessionResourceReleaseCommand`
-- The **PDU Session Establishment Accept** is delivered inside a second
-  `InitialContextSetupRequest` (with a `PDUSessionResourceSetupListCxtReq`
-  IE instead of the SUReq variant). The UE must answer with an
-  InitialContextSetupResponse that carries a
-  `PDUSessionResourceSetupListCxtRes` IE (**protocol IE id 72**) holding
-  the gNB DL transport address / TEID — otherwise the SMF never learns
-  the AN side, installs no downlink FAR, and all downlink SIP stays
-  stuck in the UPF
-- After the AMF releases the N2 association (it does so right after
-  every ICS response when no PDU session is active), any further UL NAS
-  must first go through a **Service Request in an InitialUEMessage**
-  (TS 23.502 CM-IDLE service request). The AMF pages the UE with the
-  5G-S-TMSI when the N1N2 message loses that race
-- The **Service Request MACI** is verified against the UL NAS sequence
-  number, so the request must carry the current UL Count Seqn
-- After a Paging-triggered Service Request the AMF answers with a bare
-  **Service Accept** (DownlinkNASTransport) and never pushes the pending
-  PDU Accept via ICS. Re-sending the establishment request is judged
-  **"Duplicated PDU session ID"**: the AMF answers with a
-  `PDUSessionResourceReleaseCommand` (proc 28, whose 5GSM NAS this is the
-  only place it appears) and locally releases the SM context. The UE must
-  answer Release Response + Release Complete and re-establish the session
-  from scratch, which then follows the clean connected path
-- After the N2 release the SMF tears down the N4 session (PDR/FAR) within
-  ~20 ms, so any **N3 GTP-U packet sent afterwards is silently dropped by
-  the UPF** — a GTP-U encapsulated registration (seq-reg round 2) cannot
-  survive the CN-IDLE transition; the runner detects this via an
-  NGSetupResponse liveness check and skips the round with a precise cause
-  (Open5GS keeps the N4 session and runs the round fully)
+| Free5GC behavior | Consequence / handling |
+|------------------|------------------------|
+| **Service Accept** arrives in `DownlinkNASTransport` instead of the Open5GS-style `InitialContextSetupRequest` | handled by the UE code |
+| Session release command arrives in `DownlinkNASTransport` instead of `PDUSessionResourceReleaseCommand` | handled by the UE code |
+| **PDU Session Establishment Accept** rides in a second `InitialContextSetupRequest` (`PDUSessionResourceSetupListCxtReq` IE) | the UE's ICS Response must carry `PDUSessionResourceSetupListCxtRes` (**IE id 72**) with the gNB DL address/TEID, or the SMF never learns the AN side and downlink SIP stalls in the UPF |
+| AMF releases N2 right after every ICS response with no active PDU session (CN-IDLE) | further UL NAS needs a **Service Request** in an `InitialUEMessage` first; the AMF pages via 5G-S-TMSI when the N1N2 message loses the race |
+| **Service Request MACI** checked against the UL NAS sequence number | the request must carry the current UL Count Seqn |
+| After a Paging-triggered Service Request the AMF answers a bare **Service Accept** and never pushes the pending PDU Accept via ICS | re-sending is judged **"Duplicated PDU session ID"**: the AMF replies `PDUSessionResourceReleaseCommand` (proc 28 — the only place its 5GSM NAS appears) and releases the SM context; the UE completes the release and re-establishes from scratch |
+| After N2 release the SMF tears down the N4 session within ~20 ms, so **N3 GTP-U is silently dropped** | seq-reg round 2 cannot survive CN-IDLE; the runner probes liveness via NGSetupResponse and skips the round with a cause (Open5GS keeps N4 and runs fully) |
 
 ## IMS Deployment Note
 
